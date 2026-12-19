@@ -79,6 +79,7 @@ fn preferences(enabled: bool, admin: bool) -> Settings {
         block_ctrl_space: false,
         disable_system_hotkeys: false,
         switching_method: Method::MicrosoftPinyinMode,
+        long_press_ms: 1000,
     }
 }
 fn save(changed: bool) -> ApplyMode {

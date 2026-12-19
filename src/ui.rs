@@ -20,6 +20,7 @@ use windows_sys::{
     core::w,
 };
 use winreg::types::FromRegValue;
+const TBM_GETPOS: u32 = WM_USER;
 
 const TRAY: u32 = WM_APP + 7;
 const OPEN: i32 = 120;
@@ -31,6 +32,8 @@ const CTRL: i32 = 113;
 const ADMIN: i32 = 114;
 const START: i32 = 115;
 const LOGS: i32 = 116;
+const SLIDER: i32 = 117;
+const DURATION: i32 = 118;
 const STATUS: i32 = 201;
 const HINT: i32 = 202;
 const TITLE: &str = "LangTap";
@@ -111,7 +114,8 @@ fn theme(h: HWND, dark: bool) {
         let on = i32::from(dark);
         DwmSetWindowAttribute(h, 20, (&on as *const i32).cast(), 4);
         for id in [
-            IDOK, IDCANCEL, LOGS, LAYOUT, PINYIN, HOTKEYS, CTRL, ADMIN, START, 210, 211, 212,
+            IDOK, IDCANCEL, LOGS, LAYOUT, PINYIN, HOTKEYS, CTRL, ADMIN, START, SLIDER, 210, 211,
+            212,
         ] {
             let control = GetDlgItem(h, id);
             if !dark {
@@ -129,6 +133,13 @@ fn text(h: HWND, id: i32, value: &str) {
     unsafe {
         SetDlgItemTextW(h, id, wide(value).as_ptr());
     }
+}
+fn slider_position(h: HWND) -> u32 {
+    unsafe { SendDlgItemMessageW(h, SLIDER, TBM_GETPOS, 0, 0) as u32 }
+}
+fn duration_text(h: HWND) {
+    let pos = slider_position(h);
+    text(h, DURATION, &format!("{}.{} 秒", pos / 10, pos % 10));
 }
 fn fill(h: HWND, s: Settings, blocked: bool) {
     BASE.set(s);
@@ -152,6 +163,12 @@ fn fill(h: HWND, s: Settings, blocked: bool) {
         ] {
             CheckDlgButton(h, key, b as u32);
         }
+        SendDlgItemMessageW(h, SLIDER, TBM_SETRANGE, 1, (2 | (20 << 16)) as isize);
+        SendDlgItemMessageW(h, SLIDER, TBM_SETTICFREQ, 2, 0);
+        SendDlgItemMessageW(h, SLIDER, TBM_SETLINESIZE, 0, 1);
+        SendDlgItemMessageW(h, SLIDER, TBM_SETPAGESIZE, 0, 2);
+        SendDlgItemMessageW(h, SLIDER, TBM_SETPOS, 1, (s.long_press_ms / 100) as isize);
+        duration_text(h);
         EnableWindow(GetDlgItem(h, IDOK), 0);
     }
     text(
@@ -185,6 +202,7 @@ fn pending(h: HWND) -> Settings {
         block_ctrl_space: checked(CTRL),
         disable_system_hotkeys: checked(HOTKEYS),
         run_as_administrator: checked(ADMIN),
+        long_press_ms: slider_position(h) * 100,
     }
 }
 fn start_changed(h: HWND) -> bool {
@@ -336,6 +354,11 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
         WM_CLOSE => unsafe {
             ShowWindow(h, SW_HIDE);
         },
+        WM_HSCROLL if !BUSY.get() && lp as HWND == unsafe { GetDlgItem(h, SLIDER) } => {
+            duration_text(h);
+            changed(h);
+            return 1;
+        }
         WM_COMMAND => {
             if (wp >> 16) == 0 && !BUSY.replace(true) {
                 if let Err(e) = command(h, (wp & 0xffff) as i32) {
@@ -371,6 +394,13 @@ struct Window(HWND);
 impl Window {
     fn create() -> io::Result<Self> {
         unsafe {
+            let controls = INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_BAR_CLASSES,
+            };
+            if InitCommonControlsEx(&controls) == 0 {
+                return Err(io::Error::last_os_error());
+            }
             TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
             let h = CreateDialogParamW(
                 GetModuleHandleW(null()),
@@ -435,6 +465,7 @@ pub fn run(notices: &[String], ready: Option<&str>) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     fn caption(h: HWND, id: i32) -> String {
         let mut buf = [0u16; 128];
         let n = unsafe { GetDlgItemTextW(h, id, buf.as_mut_ptr(), buf.len() as i32) };
@@ -471,7 +502,9 @@ mod tests {
                 theme(h, dark);
                 assert_eq!(DARK.get(), dark);
                 if dark {
-                    for id in [LAYOUT, PINYIN, HOTKEYS, CTRL, ADMIN, START, 210, 211, 212] {
+                    for id in [
+                        LAYOUT, PINYIN, HOTKEYS, CTRL, ADMIN, START, SLIDER, 210, 211, 212,
+                    ] {
                         assert_eq!(GetWindowTheme(GetDlgItem(h, id)), 0, "control {id}");
                     }
                     let dc = GetDC(h);
@@ -531,6 +564,19 @@ mod tests {
         fill(h, s, true);
         assert_eq!(pending(h), s);
         unsafe {
+            assert_eq!(slider_position(h), 10);
+            assert_eq!(caption(h, DURATION), "1.0 秒");
+            assert_eq!(IsWindowEnabled(GetDlgItem(h, IDOK)), 0);
+            SendDlgItemMessageW(h, SLIDER, TBM_SETPOS, 1, 5);
+            SendMessageW(h, WM_HSCROLL, 0, GetDlgItem(h, SLIDER) as isize);
+            assert_eq!(pending(h).long_press_ms, 500);
+            assert_eq!(caption(h, DURATION), "0.5 秒");
+            assert_ne!(IsWindowEnabled(GetDlgItem(h, IDOK)), 0);
+            SendDlgItemMessageW(h, SLIDER, TBM_SETPOS, 1, 10);
+            SendMessageW(h, WM_HSCROLL, 0, GetDlgItem(h, SLIDER) as isize);
+            assert_eq!(pending(h).long_press_ms, 1000);
+            assert_eq!(caption(h, DURATION), "1.0 秒");
+            assert_eq!(IsWindowEnabled(GetDlgItem(h, IDOK)), 0);
             for id in [
                 IDOK, IDCANCEL, LAYOUT, PINYIN, HOTKEYS, CTRL, ADMIN, START, LOGS, HINT, STATUS,
             ] {

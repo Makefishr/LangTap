@@ -26,6 +26,7 @@ pub struct Settings {
     pub disable_system_hotkeys: bool,
     pub block_ctrl_space: bool,
     pub autostart: Option<bool>,
+    pub long_press_ms: u32,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -35,6 +36,7 @@ impl Default for Settings {
             disable_system_hotkeys: true,
             block_ctrl_space: true,
             autostart: None,
+            long_press_ms: 1000,
         }
     }
 }
@@ -81,7 +83,13 @@ impl Settings {
 }
 fn decode(bytes: &[u8]) -> serde_json::Result<Settings> {
     let obj: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)?;
-    serde_json::from_value(obj.into())
+    let settings: Settings = serde_json::from_value(obj.into())?;
+    if !(200..=2000).contains(&settings.long_press_ms)
+        || !settings.long_press_ms.is_multiple_of(100)
+    {
+        return Err(serde::de::Error::custom("invalid long_press_ms"));
+    }
+    Ok(settings)
 }
 
 fn temporary_name(nonce: u128) -> String {
@@ -145,6 +153,27 @@ pub fn log(text: impl std::fmt::Display) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_press_settings() {
+        assert_eq!(decode(b"{}").unwrap().long_press_ms, 1000);
+        for v in (200..=2000).step_by(100) {
+            let s = Settings {
+                long_press_ms: v,
+                ..Settings::default()
+            };
+            assert_eq!(decode(&serde_json::to_vec(&s).unwrap()).unwrap(), s);
+        }
+        for json in [
+            r#"{"long_press_ms":0}"#,
+            r#"{"long_press_ms":100}"#,
+            r#"{"long_press_ms":250}"#,
+            r#"{"long_press_ms":2100}"#,
+            r#"{"long_press_ms":null}"#,
+            r#"{"long_press_ms":"1000"}"#,
+        ] {
+            assert!(decode(json.as_bytes()).is_err(), "{json}");
+        }
+    }
     #[test]
     fn old_settings() {
         let s = decode(br#"{"switching_method":"microsoft_pinyin_mode","unknown":42}"#).unwrap();

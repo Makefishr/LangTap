@@ -7,7 +7,7 @@ use std::{
     io,
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
         mpsc::{Sender, channel, sync_channel},
     },
     thread::{self, JoinHandle},
@@ -21,9 +21,11 @@ use windows_sys::Win32::{
 
 static BLOCK: AtomicBool = AtomicBool::new(true);
 static PINYIN: AtomicBool = AtomicBool::new(false);
+static LONG_PRESS_MS: AtomicU32 = AtomicU32::new(1000);
 pub fn configure(s: Settings) {
     BLOCK.store(s.block_ctrl_space, Relaxed);
     PINYIN.store(s.switching_method == Method::MicrosoftPinyinMode, Relaxed);
+    LONG_PRESS_MS.store(s.long_press_ms, Relaxed);
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -66,6 +68,7 @@ impl Keys {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // Keeps the hook event inputs explicit without hot-path allocation.
     fn event(
         &mut self,
         key: u16,
@@ -74,6 +77,7 @@ impl Keys {
         caps_on: bool,
         win: bool,
         block: bool,
+        threshold_ms: u32,
     ) -> KeyResult {
         use KeyResult::*;
         if key == VK_CAPITAL {
@@ -92,7 +96,7 @@ impl Keys {
             self.pass_caps = false;
             return match self.start.take() {
                 None => Pass,
-                Some(t) if time.wrapping_sub(t) >= 1000 => {
+                Some(t) if time.wrapping_sub(t) >= threshold_ms => {
                     self.uppercase = true;
                     Uppercase
                 }
@@ -145,6 +149,7 @@ unsafe extern "system" fn callback(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     key == VK_CAPITAL && caps_on(),
                     win,
                     block,
+                    LONG_PRESS_MS.load(Relaxed),
                 )
             });
             match action {
@@ -307,13 +312,16 @@ mod tests {
     fn release_lost_during_refresh_does_not_extend_next_press() {
         for caps_on in [false, true] {
             let mut k = Keys::default();
-            k.event(VK_CAPITAL, true, 10, caps_on, false, false);
+            k.event(VK_CAPITAL, true, 10, caps_on, false, false, 1000);
             k.resync(|_| false);
             assert_eq!(k.start, None);
             assert!(!k.pass_caps);
-            assert_eq!(k.event(VK_CAPITAL, true, 2100, false, false, false), Block);
             assert_eq!(
-                k.event(VK_CAPITAL, false, 2200, false, false, false),
+                k.event(VK_CAPITAL, true, 2100, false, false, false, 1000),
+                Block
+            );
+            assert_eq!(
+                k.event(VK_CAPITAL, false, 2200, false, false, false, 1000),
                 Switch
             );
         }
@@ -321,12 +329,15 @@ mod tests {
     #[test]
     fn refresh_keeps_a_held_press_and_reseeds_modifiers() {
         let mut k = Keys::default();
-        k.event(VK_LSHIFT, true, 1, false, false, false);
-        k.event(VK_CAPITAL, true, 100, false, false, false);
+        k.event(VK_LSHIFT, true, 1, false, false, false, 1000);
+        k.event(VK_CAPITAL, true, 100, false, false, false, 1000);
         k.resync(|key| matches!(key, VK_CAPITAL | VK_RCONTROL));
-        assert_eq!(k.event(VK_SPACE, true, 101, false, false, true), Block);
         assert_eq!(
-            k.event(VK_CAPITAL, false, 1100, false, false, false),
+            k.event(VK_SPACE, true, 101, false, false, true, 1000),
+            Block
+        );
+        assert_eq!(
+            k.event(VK_CAPITAL, false, 1100, false, false, false, 1000),
             Uppercase
         );
         k.resync(|_| false);
@@ -342,7 +353,10 @@ mod tests {
                 (2000, Uppercase),
             ] {
                 let mut k = Keys::default();
-                assert_eq!(k.event(VK_CAPITAL, true, start, false, false, true), Block);
+                assert_eq!(
+                    k.event(VK_CAPITAL, true, start, false, false, true, 1000),
+                    Block
+                );
                 assert_eq!(
                     k.event(
                         VK_CAPITAL,
@@ -350,7 +364,8 @@ mod tests {
                         start.wrapping_add(elapsed / 2),
                         false,
                         false,
-                        true
+                        true,
+                        1000
                     ),
                     Block
                 );
@@ -361,47 +376,63 @@ mod tests {
                         start.wrapping_add(elapsed),
                         false,
                         false,
-                        true
+                        true,
+                        1000
                     ),
                     expect
                 );
-                assert_eq!(k.event(VK_CAPITAL, false, 0, false, false, true), Pass);
+                assert_eq!(
+                    k.event(VK_CAPITAL, false, 0, false, false, true, 1000),
+                    Pass
+                );
             }
         }
     }
     #[test]
     fn next_press_after_long_passes_even_before_led_feedback() {
         let mut k = Keys::default();
-        assert_eq!(k.event(VK_CAPITAL, true, 1, false, false, false), Block);
         assert_eq!(
-            k.event(VK_CAPITAL, false, 1001, false, false, false),
+            k.event(VK_CAPITAL, true, 1, false, false, false, 1000),
+            Block
+        );
+        assert_eq!(
+            k.event(VK_CAPITAL, false, 1001, false, false, false, 1000),
             Uppercase
         );
-        assert_eq!(k.event(VK_CAPITAL, true, 1002, false, false, false), Pass);
-        assert_eq!(k.event(VK_CAPITAL, false, 1005, false, false, false), Pass);
-        assert_eq!(k.event(VK_CAPITAL, true, 1007, false, false, false), Block);
+        assert_eq!(
+            k.event(VK_CAPITAL, true, 1002, false, false, false, 1000),
+            Pass
+        );
+        assert_eq!(
+            k.event(VK_CAPITAL, false, 1005, false, false, false, 1000),
+            Pass
+        );
+        assert_eq!(
+            k.event(VK_CAPITAL, true, 1007, false, false, false, 1000),
+            Block
+        );
     }
     #[test]
     fn uppercase_off_is_native() {
         let mut k = Keys::default();
         for (down, on) in [(true, true), (true, false), (false, false)] {
-            assert_eq!(k.event(VK_CAPITAL, down, 0, on, false, true), Pass);
+            assert_eq!(k.event(VK_CAPITAL, down, 0, on, false, true, 1000), Pass);
         }
     }
     #[test]
     fn shortcuts() {
         for ctrl in &MODS[..3] {
             let mut k = Keys::default();
-            assert_eq!(k.event(*ctrl, true, 0, false, false, true), Pass);
-            assert_eq!(k.event(VK_SPACE, true, 0, false, false, true), Block);
-            assert_eq!(k.event(VK_SPACE, false, 0, false, false, true), Pass);
-            assert_eq!(k.event(VK_SPACE, true, 0, false, false, false), Pass);
+            assert_eq!(k.event(*ctrl, true, 0, false, false, true, 1000), Pass);
+            assert_eq!(k.event(VK_SPACE, true, 0, false, false, true, 1000), Block);
+            assert_eq!(k.event(VK_SPACE, false, 0, false, false, true, 1000), Pass);
+            assert_eq!(k.event(VK_SPACE, true, 0, false, false, false, 1000), Pass);
             for key in &MODS[3..] {
-                k.event(*key, true, 0, false, false, true);
-                assert_eq!(k.event(VK_SPACE, true, 0, false, false, true), Pass);
-                assert_eq!(k.event(VK_SPACE, true, 0, false, true, false), Block);
-                assert_eq!(k.event(0x54, true, 0, false, false, true), Pass);
-                k.event(*key, false, 0, false, false, true);
+                k.event(*key, true, 0, false, false, true, 1000);
+                assert_eq!(k.event(VK_SPACE, true, 0, false, false, true, 1000), Pass);
+                assert_eq!(k.event(VK_SPACE, true, 0, false, true, false, 1000), Block);
+                assert_eq!(k.event(0x54, true, 0, false, false, true, 1000), Pass);
+                k.event(*key, false, 0, false, false, true, 1000);
             }
         }
     }
@@ -413,8 +444,57 @@ mod tests {
             (VK_RCONTROL, true),
             (VK_LCONTROL, false),
         ] {
-            k.event(key, down, 0, false, false, true);
+            k.event(key, down, 0, false, false, true, 1000);
         }
-        assert_eq!(k.event(VK_SPACE, true, 0, false, false, true), Block);
+        assert_eq!(k.event(VK_SPACE, true, 0, false, false, true, 1000), Block);
+    }
+    #[test]
+    fn rapid_short_presses_switch_once_each() {
+        let mut k = Keys::default();
+        for i in 0..100 {
+            let t = i * 20;
+            assert_eq!(
+                k.event(VK_CAPITAL, true, t, false, false, true, 1000),
+                Block
+            );
+            assert_eq!(
+                k.event(VK_CAPITAL, true, t + 1, false, false, true, 1000),
+                Block
+            );
+            assert_eq!(
+                k.event(VK_CAPITAL, false, t + 10, false, false, true, 1000),
+                Switch
+            );
+            assert_eq!(
+                k.event(VK_CAPITAL, false, t + 11, false, false, true, 1000),
+                Pass
+            );
+        }
+    }
+    #[test]
+    fn custom_threshold_boundaries() {
+        for threshold in [300_u32, 1500] {
+            for start in [50_u32, u32::MAX - threshold / 2] {
+                for (elapsed, expected) in [(threshold - 1, Switch), (threshold, Uppercase)] {
+                    let mut k = Keys::default();
+                    assert_eq!(
+                        k.event(VK_CAPITAL, true, start, false, false, true, threshold),
+                        Block
+                    );
+                    assert_eq!(
+                        k.event(
+                            VK_CAPITAL,
+                            false,
+                            start.wrapping_add(elapsed),
+                            false,
+                            false,
+                            true,
+                            threshold
+                        ),
+                        expected
+                    );
+                }
+            }
+        }
     }
 }
