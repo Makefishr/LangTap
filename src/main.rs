@@ -1,0 +1,297 @@
+#![windows_subsystem = "windows"]
+
+mod data;
+mod hook;
+mod ime;
+mod registry;
+#[cfg(test)]
+mod runtime_tests;
+mod session;
+mod startup;
+mod ui;
+
+use data::{Settings, log};
+use session::{Instance, admin};
+use startup::{Apartment, Startup};
+use std::{io, process::ExitCode};
+use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+enum ApplyMode {
+    Startup,
+    Save { autostart_changed: bool },
+}
+
+enum Registration {
+    Ready,
+    Removed,
+    NeedsElevation,
+}
+
+trait Runtime {
+    fn elevated(&self) -> bool;
+    fn load(&self) -> io::Result<Settings>;
+    fn save(&mut self, settings: Settings) -> io::Result<()>;
+    fn configure_hook(&mut self, settings: Settings);
+    fn hotkeys(&mut self, disable: bool) -> io::Result<()>;
+    fn registered(&self) -> io::Result<bool>;
+    fn reset_approval(&mut self) -> io::Result<()>;
+    fn reconcile(&mut self, enabled: bool, administrator: bool) -> io::Result<Registration>;
+}
+
+struct WindowsRuntime;
+impl Runtime for WindowsRuntime {
+    fn elevated(&self) -> bool {
+        admin()
+    }
+    fn load(&self) -> io::Result<Settings> {
+        Settings::read()
+    }
+    fn save(&mut self, settings: Settings) -> io::Result<()> {
+        settings.save()
+    }
+    fn configure_hook(&mut self, settings: Settings) {
+        hook::configure(settings)
+    }
+    fn hotkeys(&mut self, disable: bool) -> io::Result<()> {
+        registry::apply_hotkeys(disable)
+    }
+    fn registered(&self) -> io::Result<bool> {
+        Startup::connect()?.registered()
+    }
+    fn reset_approval(&mut self) -> io::Result<()> {
+        startup::reset()
+    }
+    fn reconcile(&mut self, enabled: bool, administrator: bool) -> io::Result<Registration> {
+        let startup = Startup::connect()?;
+        if startup.needs_elevation(enabled, administrator)? {
+            return Ok(Registration::NeedsElevation);
+        }
+        let changed = startup.apply(enabled, administrator)?;
+        Ok(if changed && !enabled {
+            Registration::Removed
+        } else {
+            Registration::Ready
+        })
+    }
+}
+
+fn apply(
+    runtime: &mut impl Runtime,
+    mut s: Settings,
+    mode: ApplyMode,
+) -> io::Result<(bool, Vec<String>)> {
+    let mut warnings = Vec::new();
+    let interactive = matches!(mode, ApplyMode::Save { .. });
+    let explicit = matches!(
+        mode,
+        ApplyMode::Save {
+            autostart_changed: true
+        }
+    );
+    if interactive {
+        // A failed save must leave the running hook and Windows settings alone.
+        runtime.save(s)?;
+    } else if s.autostart.is_none() {
+        // Migrate the registered intent, even if Startup Apps currently masks it.
+        match runtime.registered() {
+            Ok(registered) => {
+                s.autostart = Some(registered);
+                if let Err(e) = runtime.save(s) {
+                    s.autostart = None;
+                    warnings.push(format!("自启偏好迁移失败：{e}"));
+                }
+            }
+            Err(e) => warnings.push(format!("读取登录自启失败：{e}")),
+        }
+    }
+    runtime.configure_hook(s);
+    if let Err(e) = runtime.hotkeys(s.disable_system_hotkeys) {
+        warnings.push(format!("系统快捷键未能完整应用：{e}"));
+    }
+    let mut elevate = interactive && s.run_as_administrator && !runtime.elevated();
+    let startup_result = (|| -> io::Result<()> {
+        let Some(enabled) = s.autostart else {
+            return Ok(());
+        };
+        if enabled && explicit {
+            // Consume the explicit re-enable before a possible handoff. The new
+            // instance only sees persisted preferences, not the UI baseline.
+            runtime.reset_approval()?;
+        }
+        match runtime.reconcile(enabled, s.run_as_administrator)? {
+            // The Run value and task may already be gone, leaving only StartupApproved.
+            Registration::Ready if !enabled && explicit => runtime.reset_approval()?,
+            // Clean up after an explicit uninstall, including deferred elevated repairs.
+            Registration::Removed if !interactive || explicit => runtime.reset_approval()?,
+            Registration::Ready | Registration::Removed => {}
+            Registration::NeedsElevation if interactive => elevate = true,
+            Registration::NeedsElevation => {
+                warnings.push("更新启动任务需要管理员权限，请在设置中重新保存。".into())
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = startup_result {
+        warnings.push(format!("登录自启未能确认：{e}"))
+    }
+    for msg in &warnings {
+        log(msg);
+    }
+    Ok((elevate, warnings))
+}
+
+fn save_settings(s: Settings, autostart_changed: bool) -> io::Result<(bool, Vec<String>)> {
+    apply(
+        &mut WindowsRuntime,
+        s,
+        ApplyMode::Save { autostart_changed },
+    )
+}
+
+// Called only after a failed interactive handoff, once we own the mutex again.
+fn rollback_elevation(
+    runtime: &mut impl Runtime,
+    error: io::Error,
+    notices: &mut Vec<String>,
+) -> io::Result<Settings> {
+    notices.push(format!("{error}。继续以普通模式运行。"));
+    let mut latest = runtime.load()?;
+    if latest.run_as_administrator {
+        latest.run_as_administrator = false;
+        if let Err(e) = runtime.save(latest) {
+            notices.push(format!("回滚管理员偏好失败：{e}"));
+        }
+    }
+    Ok(latest)
+}
+
+fn manage(enabled: bool, child: bool) -> io::Result<()> {
+    if child && !admin() {
+        return Err(io::Error::other("缺少管理员权限"));
+    }
+    let mut s = Settings::read()?;
+    let startup = Startup::connect()?;
+    if startup.needs_elevation(enabled, s.run_as_administrator)? {
+        return session::elevated_cli(enabled);
+    }
+    startup.apply(enabled, s.run_as_administrator)?;
+    startup::reset()?;
+    s.autostart = Some(enabled);
+    s.save()
+}
+
+fn desktop(login: bool, task: bool, mut ready: Option<&str>) -> io::Result<()> {
+    if let Some(name) = ready
+        && (!admin() || !session::valid_event(name))
+    {
+        return Err(io::Error::other("无效的管理员重启请求"));
+    }
+    let mut notices = Vec::new();
+    let mut s = Settings::read()?;
+    if login && !task && s.run_as_administrator && !admin() {
+        match Startup::connect().and_then(|st| st.start_task()) {
+            Ok(()) => return Ok(()),
+            Err(e) => notices.push(format!("管理员自启失败，本次以普通模式运行。{e}")),
+        }
+    }
+    let Some(mut instance) = Instance::acquire(if ready.is_some() { 30000 } else { 0 })? else {
+        return Ok(());
+    };
+    if !login && !admin() && s.run_as_administrator {
+        match session::handoff(instance) {
+            Ok(()) => return Ok(()),
+            Err(e) => notices.push(format!("管理员模式启动失败，本次以普通模式运行。{e}")),
+        }
+        let Some(retry) = Instance::acquire(5000)? else {
+            return Ok(());
+        };
+        instance = retry;
+    }
+    loop {
+        log(format!(
+            "MacStyleIME {} started, elevated={}",
+            env!("CARGO_PKG_VERSION"),
+            admin()
+        ));
+        notices.extend(apply(&mut WindowsRuntime, s, ApplyMode::Startup)?.1);
+        if !ui::run(&notices, ready.take())? {
+            log("MacStyleIME stopped");
+            return Ok(());
+        }
+        notices.clear();
+        let Err(error) = session::handoff(instance) else {
+            return Ok(());
+        };
+        let Some(retry) = Instance::acquire(5000)? else {
+            return Ok(());
+        };
+        instance = retry;
+        s = rollback_elevation(&mut WindowsRuntime, error, &mut notices)?;
+    }
+}
+
+fn run(args: &[&str]) -> io::Result<()> {
+    let _apt = Apartment::init()?;
+    match args {
+        [] => desktop(false, false, None),
+        ["--autostart"] => desktop(true, false, None),
+        ["--autostart-task"] => desktop(true, true, None),
+        ["--elevated-restart", name] => desktop(false, false, Some(name)),
+        ["--install" | "--uninstall"] | ["--install" | "--uninstall", "--elevated-cli-child"] => {
+            let enabled = args[0] == "--install";
+            manage(enabled, args.len() == 2)?;
+            if args.len() == 1 {
+                println!(
+                    "{}",
+                    if enabled {
+                        "已添加登录自启。"
+                    } else {
+                        "已移除登录自启，正在运行的实例不受影响。"
+                    }
+                )
+            }
+            Ok(())
+        }
+        ["-h" | "--help"] => {
+            println!(
+                "Mac-style IME Switcher {}\n  --install    添加当前用户登录自启\n  --uninstall  移除登录自启\n  --help       显示帮助",
+                env!("CARGO_PKG_VERSION")
+            );
+            Ok(())
+        }
+        _ => Err(io::Error::other(
+            "用法：MacStyleIME.exe [--install | --uninstall | --help]",
+        )),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let silent = matches!(
+        args.as_slice(),
+        ["--elevated-restart", _] | [_, "--elevated-cli-child"]
+    );
+    if !args.is_empty() && !silent {
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            log(format!("启动失败：{e}"));
+            if !silent {
+                eprintln!("{e}");
+                if args.is_empty() || matches!(args.as_slice(), ["--install" | "--uninstall"]) {
+                    ui::error(&e.to_string())
+                }
+            }
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1,0 +1,57 @@
+#pragma code_page(65001)
+#include <windows.h>
+101 ICON "app.ico"
+1 RT_MANIFEST "app.manifest"
+1 VERSIONINFO
+ FILEVERSION 3,0,0,0
+ PRODUCTVERSION 3,0,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "080404b0"
+  BEGIN
+   VALUE "CompanyName", "Makefishr"
+   VALUE "FileDescription", "Mac-style IME Switcher"
+   VALUE "FileVersion", "3.0.0"
+   VALUE "InternalName", "MacStyleIME"
+   VALUE "OriginalFilename", "MacStyleIME.exe"
+   VALUE "LegalCopyright", "Copyright (c) 2026 Makefishr"
+   VALUE "ProductName", "Mac-style IME Switcher"
+   VALUE "ProductVersion", "3.0.0"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x0804, 1200
+ END
+END
+
+102 DIALOGEX 0, 0, 314, 307
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CAPTION "Mac-style IME Switcher  设置"
+FONT 9, "Microsoft YaHei UI", 400, 0, 134
+BEGIN
+ ICON 101, -1, 14, 10, 20, 20
+ LTEXT "Mac-style IME Switcher", 200, 40, 10, 170, 13
+ LTEXT "短按切换中英文，长按 1 秒开启大写锁定。", -1, 40, 24, 230, 12
+ RTEXT "", 201, 214, 10, 86, 12
+ GROUPBOX "切换方式", 210, 12, 42, 290, 76
+ AUTORADIOBUTTON "切换键盘输入法", 110, 23, 57, 262, 12, WS_GROUP | WS_TABSTOP
+ LTEXT "在英文键盘和微软拼音之间切换。", -1, 36, 71, 255, 11
+ AUTORADIOBUTTON "仅切换微软拼音的中 / 英文模式", 111, 23, 86, 262, 12
+ LTEXT "请先切到微软拼音，部分应用可能不支持此方式。", -1, 36, 100, 255, 11
+ GROUPBOX "快捷键", 211, 12, 122, 290, 54, WS_GROUP
+ AUTOCHECKBOX "关闭系统语言切换快捷键（Ctrl+Shift 和 Alt+Shift）", 112, 23, 137, 269, 13, WS_TABSTOP
+ AUTOCHECKBOX "拦截 Ctrl+Space（Win+Space 始终拦截）", 113, 23, 155, 269, 13, WS_TABSTOP
+ GROUPBOX "运行与启动", 212, 12, 180, 290, 55
+ AUTOCHECKBOX "以管理员身份运行", 114, 23, 195, 269, 13, WS_TABSTOP
+ AUTOCHECKBOX "开机时自动运行", 115, 23, 213, 269, 13, WS_TABSTOP
+ LTEXT "", 202, 15, 243, 284, 28
+ PUSHBUTTON "打开日志文件夹", 116, 12, 275, 85, 20
+ PUSHBUTTON "取消", IDCANCEL, 177, 275, 58, 20
+ DEFPUSHBUTTON "保存", IDOK, 244, 275, 58, 20
+END

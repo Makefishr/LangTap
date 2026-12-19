@@ -2,7 +2,11 @@
 
 用 CapsLock 在 Windows 10/11 上切换中英文：短按切换，长按开启大写锁定。程序常驻系统托盘，无需安装。
 
-[下载 exe](https://github.com/Makefishr/mac-style-ime-switcher/releases/latest) · [更新记录](https://github.com/Makefishr/mac-style-ime-switcher/releases)
+[已发布版本](https://github.com/Makefishr/mac-style-ime-switcher/releases/latest) · [更新记录](https://github.com/Makefishr/mac-style-ime-switcher/releases)
+
+## 从 2.0.0 升级
+
+3.0.0 使用 Rust 和 Windows 原生控件，沿用 2.0.0 的设置、日志、快捷键备份和启动项。请先从托盘退出旧版，再用新版 `MacStyleIME.exe` 替换原文件并启动。若更换了存放目录，请重新检查自启设置。
 
 ## 开始使用
 
@@ -93,12 +97,37 @@ MacStyleIME.exe --help       显示帮助
 
 ## 从源码构建
 
-需要 Windows、64 位 Python 3.12 及 Windows Python Launcher。在仓库根目录运行：
+在 Windows x64 安装 Rust 稳定版（MSVC 工具链）、Visual Studio Build Tools 的 MSVC x64/x86 工具和 Windows SDK。在仓库根目录运行以下命令。
 
 ```bat
 build_ime.bat
 ```
 
-脚本会从 PyPI 下载依赖，在全新的隔离环境中按 `requirements-build.txt` 校验版本与 SHA-256，然后生成仓库根目录下的 `MacStyleIME.exe`。运行前请备份需要保留的旧 exe，脚本会先删除原输出文件。
+脚本使用 `Cargo.lock` 锁定的依赖编译，成功后将生成的 `MacStyleIME.exe` 复制到仓库根目录并覆盖同名文件。若该文件正在运行，请先退出程序。`.cargo/config.toml` 为 x64 MSVC 目标静态链接 C 运行库。程序的图标、版本信息、中文设置窗口和 DPI 清单由 Windows 资源编译器嵌入。
 
-更新构建依赖时，先修改 `requirements-build.in`，再在受控的 Windows x64 / Python 3.12 环境中重新生成并审查锁文件。
+### 开发与测试
+
+```powershell
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+常规测试用内存模拟自启、提权和系统快捷键，用临时文件验证配置读写。设置窗口保持隐藏，测试不会读写实际启动项或连接任务计划服务。
+
+以下测试按需单独运行。`scheduler_read_only` 只读查询当前用户的启动项和计划任务。`tray_and_hook_lifecycle` 需要有资源管理器的交互桌面，测试钩子放行所有按键。
+
+```powershell
+cargo test --locked scheduler_read_only -- --ignored
+cargo test --locked tray_and_hook_lifecycle -- --ignored
+```
+
+核对已有管理员自启时，可将环境变量 `MACSTYLE_EXISTING_EXE` 设为已登记的程序完整路径，再执行 `cargo test --locked verify_existing_installation -- --ignored`。该测试只核对启动命令与任务定义。
+
+手工验收时，请在测试账户中检查以下行为。
+
+- 短按切换、长按点亮大写灯、再次按下关闭大写。分别验证普通编辑器、对话框和控制台。
+- 在微软拼音中来回切换中英文，确认 Ctrl+Shift+Space 仍可用。
+- 关闭系统快捷键后再恢复，检查原值及备份文件。模拟重载失败时应保留备份。
+- 分别取消、允许管理员权限请求，检查托盘和单实例交接。禁用任务管理器启动项后保存其他偏好，确认自启仍禁用。
+- 重新登录，检查普通模式及管理员模式的登录启动和退出。

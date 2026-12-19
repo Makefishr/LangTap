@@ -1,12 +1,7 @@
+/target/
+/dist/
+*.exe
+*.log
 .env
 .mcp.json
-*.log
-*.spec
-build/
-dist/
-cache/
-.build-venv/
-__pycache__/
-ime_switcher/__pycache__/
-*.exe
 .claude/

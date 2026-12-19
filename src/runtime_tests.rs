@@ -1,0 +1,320 @@
+//! Exercise the settings and handoff paths without the registry, COM or UAC.
+use super::*;
+use data::Method;
+
+#[derive(Default)]
+struct Fake {
+    disk: Settings,
+    elevated: bool,
+    blocked: bool,
+    run: bool,
+    task: bool,
+    hook: Option<Settings>,
+    hotkeys: Option<bool>,
+    resets: usize,
+    writes: usize,
+    fail_save: bool,
+    fail_hotkeys: bool,
+    fail_scheduler: bool,
+}
+
+impl Runtime for Fake {
+    fn elevated(&self) -> bool {
+        self.elevated
+    }
+    fn load(&self) -> io::Result<Settings> {
+        Ok(self.disk)
+    }
+    fn save(&mut self, settings: Settings) -> io::Result<()> {
+        if self.fail_save {
+            return Err(io::Error::other("disk full"));
+        }
+        self.disk = settings;
+        Ok(())
+    }
+    fn configure_hook(&mut self, settings: Settings) {
+        self.hook = Some(settings);
+    }
+    fn hotkeys(&mut self, disable: bool) -> io::Result<()> {
+        if self.fail_hotkeys {
+            return Err(io::Error::other("backup missing"));
+        }
+        self.hotkeys = Some(disable);
+        Ok(())
+    }
+    fn registered(&self) -> io::Result<bool> {
+        Ok(self.run || self.task)
+    }
+    fn reset_approval(&mut self) -> io::Result<()> {
+        self.resets += 1;
+        self.blocked = false;
+        Ok(())
+    }
+    fn reconcile(&mut self, enabled: bool, administrator: bool) -> io::Result<Registration> {
+        if self.fail_scheduler {
+            return Err(io::Error::other("scheduler offline"));
+        }
+        let task = enabled && administrator;
+        if (self.run, self.task) == (enabled, task) {
+            return Ok(Registration::Ready);
+        }
+        if !self.elevated && (task || self.task) {
+            return Ok(Registration::NeedsElevation);
+        }
+        self.writes += 1;
+        self.task = task;
+        self.run = enabled;
+        Ok(if enabled {
+            Registration::Ready
+        } else {
+            Registration::Removed
+        })
+    }
+}
+
+fn preferences(enabled: bool, admin: bool) -> Settings {
+    Settings {
+        autostart: Some(enabled),
+        run_as_administrator: admin,
+        block_ctrl_space: false,
+        disable_system_hotkeys: false,
+        switching_method: Method::MicrosoftPinyinMode,
+    }
+}
+fn save(changed: bool) -> ApplyMode {
+    ApplyMode::Save {
+        autostart_changed: changed,
+    }
+}
+
+#[test]
+fn failed_save_precedes_all_system_changes() {
+    let mut rt = Fake {
+        fail_save: true,
+        blocked: true,
+        ..Fake::default()
+    };
+    assert!(apply(&mut rt, preferences(true, true), save(true)).is_err());
+    assert_eq!(rt.disk, Settings::default());
+    assert!(rt.hook.is_none() && rt.hotkeys.is_none());
+    assert!(rt.blocked && !rt.run && !rt.task);
+    assert_eq!((rt.resets, rt.writes), (0, 0));
+}
+
+#[test]
+fn unrelated_save_and_role_repairs_keep_windows_disabled() {
+    let mut rt = Fake {
+        run: true,
+        blocked: true,
+        elevated: true,
+        ..Fake::default()
+    };
+    for admin in [false, true, false] {
+        let s = preferences(true, admin);
+        let (elevate, warnings) = apply(&mut rt, s, save(false)).unwrap();
+        assert!(!elevate && warnings.is_empty());
+        assert!(rt.blocked && rt.run);
+        assert_eq!(rt.task, admin);
+        assert_eq!(rt.disk, s);
+        assert_eq!(rt.hook, Some(s));
+    }
+    assert_eq!((rt.resets, rt.writes), (0, 2));
+}
+
+#[test]
+fn unrelated_save_does_not_clear_an_override_with_stale_registration() {
+    let mut rt = Fake {
+        run: true,
+        blocked: true,
+        ..Fake::default()
+    };
+    apply(&mut rt, preferences(false, false), save(false)).unwrap();
+    assert!(rt.blocked && !rt.run);
+    assert_eq!(rt.resets, 0);
+}
+
+#[test]
+fn explicit_disable_clears_orphaned_approval_without_run_or_task() {
+    let mut rt = Fake {
+        blocked: true,
+        ..Fake::default()
+    };
+    let disabled = preferences(false, false);
+    apply(&mut rt, disabled, save(false)).unwrap();
+    assert!(rt.blocked);
+    assert_eq!(
+        apply(&mut rt, disabled, save(true)).unwrap(),
+        (false, vec![])
+    );
+    assert!(!rt.blocked);
+    assert_eq!((rt.resets, rt.writes), (1, 0));
+}
+
+#[test]
+fn explicit_reenable_survives_admin_handoff_once() {
+    let mut rt = Fake {
+        run: true,
+        blocked: true,
+        ..Fake::default()
+    };
+    let s = preferences(true, true);
+    assert_eq!(apply(&mut rt, s, save(true)).unwrap(), (true, vec![]));
+    assert!(!rt.blocked && !rt.task);
+    assert_eq!(rt.resets, 1);
+    rt.elevated = true;
+    let saved = rt.disk;
+    assert_eq!(
+        apply(&mut rt, saved, ApplyMode::Startup).unwrap(),
+        (false, vec![])
+    );
+    assert!(rt.task && rt.run && !rt.blocked);
+    assert_eq!((rt.resets, rt.writes), (1, 1));
+}
+
+#[test]
+fn explicit_reenable_even_if_run_command_already_matches() {
+    let mut rt = Fake {
+        run: true,
+        blocked: true,
+        ..Fake::default()
+    };
+    assert_eq!(
+        apply(&mut rt, preferences(true, false), save(true)).unwrap(),
+        (false, vec![])
+    );
+    assert!(!rt.blocked);
+    assert_eq!((rt.resets, rt.writes), (1, 0));
+}
+
+#[test]
+fn legacy_migration_uses_registered_intent_not_effective_state() {
+    let mut rt = Fake {
+        run: true,
+        blocked: true,
+        ..Fake::default()
+    };
+    apply(&mut rt, Settings::default(), ApplyMode::Startup).unwrap();
+    assert_eq!(rt.disk.autostart, Some(true));
+    assert!(rt.blocked && rt.run);
+    assert_eq!((rt.resets, rt.writes), (0, 0));
+}
+
+#[test]
+fn failed_migration_does_not_rewrite_startup() {
+    let mut rt = Fake {
+        task: true,
+        blocked: true,
+        fail_save: true,
+        ..Fake::default()
+    };
+    let (elevate, warnings) = apply(&mut rt, Settings::default(), ApplyMode::Startup).unwrap();
+    assert!(!elevate && warnings[0].contains("迁移失败"));
+    assert_eq!(rt.disk.autostart, None);
+    assert_eq!(rt.hotkeys, Some(true));
+    assert!(rt.task && rt.blocked);
+}
+
+#[test]
+fn deleting_highest_task_requires_admin_even_when_admin_option_off() {
+    let mut rt = Fake {
+        run: true,
+        task: true,
+        ..Fake::default()
+    };
+    let s = preferences(false, false);
+    assert_eq!(apply(&mut rt, s, save(true)).unwrap(), (true, vec![]));
+    assert!(rt.task && rt.run);
+    rt.elevated = true;
+    assert_eq!(
+        apply(&mut rt, s, ApplyMode::Startup).unwrap(),
+        (false, vec![])
+    );
+    assert!(!rt.task && !rt.run);
+}
+
+#[test]
+fn logon_never_prompts_or_rolls_back_and_matching_task_is_left_alone() {
+    let s = preferences(true, true);
+    let mut rt = Fake {
+        disk: s,
+        run: true,
+        ..Fake::default()
+    };
+    let (elevate, warnings) = apply(&mut rt, s, ApplyMode::Startup).unwrap();
+    assert!(!elevate && warnings[0].contains("管理员权限"));
+    assert_eq!(rt.disk, s);
+    rt.task = true;
+    assert_eq!(
+        apply(&mut rt, s, ApplyMode::Startup).unwrap(),
+        (false, vec![])
+    );
+    assert_eq!(rt.writes, 0);
+}
+
+#[test]
+fn independent_failures_keep_successful_changes_and_elevation_request() {
+    let mut rt = Fake {
+        fail_hotkeys: true,
+        ..Fake::default()
+    };
+    let s = preferences(true, false);
+    let (_, warnings) = apply(&mut rt, s, save(true)).unwrap();
+    assert!(warnings[0].contains("backup missing") && rt.run);
+    assert_eq!(rt.hook, Some(s));
+    rt.fail_scheduler = true;
+    rt.fail_hotkeys = false;
+    let admin = preferences(true, true);
+    let (elevate, warnings) = apply(&mut rt, admin, save(false)).unwrap();
+    assert!(elevate && warnings[0].contains("scheduler offline"));
+    assert_eq!(rt.disk, admin);
+    assert_eq!(rt.hotkeys, Some(false));
+}
+
+#[test]
+fn cancelled_uac_reloads_latest_options_and_resumes_standard_startup() {
+    for enabled in [true, false] {
+        let mut rt = Fake {
+            run: !enabled,
+            ..Fake::default()
+        };
+        let s = preferences(enabled, true);
+        assert!(apply(&mut rt, s, save(true)).unwrap().0);
+        // The restored process must not use the stale pre-dialog snapshot.
+        rt.disk.block_ctrl_space = true;
+        let expected = Settings {
+            run_as_administrator: false,
+            ..rt.disk
+        };
+        let mut notices = vec![];
+        let resumed = rollback_elevation(
+            &mut rt,
+            io::Error::other("已取消管理员权限请求"),
+            &mut notices,
+        )
+        .unwrap();
+        assert!(notices[0].contains("取消"));
+        assert_eq!(rt.disk, expected);
+        assert_eq!(resumed, expected);
+        assert_eq!(
+            apply(&mut rt, resumed, ApplyMode::Startup).unwrap(),
+            (false, vec![])
+        );
+        assert_eq!(rt.run, enabled);
+        assert!(!rt.task);
+        assert_eq!(rt.hook, Some(expected));
+    }
+}
+
+#[test]
+fn rollback_save_failure_still_resumes_standard_mode() {
+    let mut rt = Fake {
+        disk: preferences(true, true),
+        fail_save: true,
+        ..Fake::default()
+    };
+    let mut notices = vec![];
+    let resumed = rollback_elevation(&mut rt, io::Error::other("timeout"), &mut notices).unwrap();
+    assert!(notices.iter().any(|n| n.contains("回滚")));
+    assert!(rt.disk.run_as_administrator);
+    assert_eq!(resumed, preferences(true, false));
+}
