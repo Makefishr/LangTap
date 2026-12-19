@@ -1,12 +1,12 @@
 [package]
-name = "mac-style-ime-switcher"
+name = "langtap"
 version = "3.0.0"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [[bin]]
-name = "MacStyleIME"
+name = "LangTap"
 path = "src/main.rs"
 
 [dependencies]

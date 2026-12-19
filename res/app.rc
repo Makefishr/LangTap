@@ -15,12 +15,12 @@ BEGIN
   BLOCK "080404b0"
   BEGIN
    VALUE "CompanyName", "Makefishr"
-   VALUE "FileDescription", "Mac-style IME Switcher"
+   VALUE "FileDescription", "LangTap"
    VALUE "FileVersion", "3.0.0"
-   VALUE "InternalName", "MacStyleIME"
-   VALUE "OriginalFilename", "MacStyleIME.exe"
+   VALUE "InternalName", "LangTap"
+   VALUE "OriginalFilename", "LangTap.exe"
    VALUE "LegalCopyright", "Copyright (c) 2026 Makefishr"
-   VALUE "ProductName", "Mac-style IME Switcher"
+   VALUE "ProductName", "LangTap"
    VALUE "ProductVersion", "3.0.0"
   END
  END
@@ -32,11 +32,11 @@ END
 
 102 DIALOGEX 0, 0, 314, 307
 STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
-CAPTION "Mac-style IME Switcher  设置"
+CAPTION "LangTap  设置"
 FONT 9, "Microsoft YaHei UI", 400, 0, 134
 BEGIN
  ICON 101, -1, 14, 10, 20, 20
- LTEXT "Mac-style IME Switcher", 200, 40, 10, 170, 13
+ LTEXT "LangTap", 200, 40, 10, 170, 13
  LTEXT "短按切换中英文，长按 1 秒开启大写锁定。", -1, 40, 24, 230, 12
  RTEXT "", 201, 214, 10, 86, 12
  GROUPBOX "切换方式", 210, 12, 42, 290, 76

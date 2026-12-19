@@ -299,7 +299,9 @@ mod tests {
     #[ignore = "requires a known existing elevated installation, read only"]
     fn verify_existing_installation() {
         let _apt = Apartment::init().unwrap();
-        let exe = std::env::var_os("MACSTYLE_EXISTING_EXE").unwrap();
+        let exe = std::env::var_os("LANGTAP_EXISTING_EXE")
+            .or_else(|| std::env::var_os("MACSTYLE_EXISTING_EXE"))
+            .unwrap();
         let st = Startup::at(exe.into()).unwrap();
         assert!(st.configured(true, true).unwrap());
     }

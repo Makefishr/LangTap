@@ -33,7 +33,7 @@ const START: i32 = 115;
 const LOGS: i32 = 116;
 const STATUS: i32 = 201;
 const HINT: i32 = 202;
-const TITLE: &str = "Mac-style IME Switcher";
+const TITLE: &str = "LangTap";
 const BLOCKED_HINT: &str = "Windows 已禁用本程序自启。重新勾选后保存即可启用。";
 thread_local! {
     static BASE:Cell<Settings>=Cell::new(Settings::default());
@@ -324,11 +324,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i
                 let large = LoadIconW(GetModuleHandleW(null()), 101usize as _);
                 SendMessageW(h, WM_SETICON, ICON_BIG as usize, large as isize);
             }
-            text(
-                h,
-                200,
-                concat!("Mac-style IME Switcher  ·  ", env!("CARGO_PKG_VERSION")),
-            );
+            text(h, 200, concat!("LangTap  ·  ", env!("CARGO_PKG_VERSION")));
         }
         WM_SETTINGCHANGE if unsafe { IsWindowVisible(h) } != 0 => {
             let dark = system_dark();

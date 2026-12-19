@@ -213,13 +213,13 @@ fn desktop(login: bool, task: bool, mut ready: Option<&str>) -> io::Result<()> {
     }
     loop {
         log(format!(
-            "MacStyleIME {} started, elevated={}",
+            "LangTap {} started, elevated={}",
             env!("CARGO_PKG_VERSION"),
             admin()
         ));
         notices.extend(apply(&mut WindowsRuntime, s, ApplyMode::Startup)?.1);
         if !ui::run(&notices, ready.take())? {
-            log("MacStyleIME stopped");
+            log("LangTap stopped");
             return Ok(());
         }
         notices.clear();
@@ -258,13 +258,13 @@ fn run(args: &[&str]) -> io::Result<()> {
         }
         ["-h" | "--help"] => {
             println!(
-                "Mac-style IME Switcher {}\n  --install    添加当前用户登录自启\n  --uninstall  移除登录自启\n  --help       显示帮助",
+                "LangTap {}\n  --install    添加当前用户登录自启\n  --uninstall  移除登录自启\n  --help       显示帮助",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
         }
         _ => Err(io::Error::other(
-            "用法：MacStyleIME.exe [--install | --uninstall | --help]",
+            "用法：LangTap.exe [--install | --uninstall | --help]",
         )),
     }
 }
