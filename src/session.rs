@@ -18,7 +18,7 @@ use windows_sys::{
     core::w,
 };
 
-const PREFIX: &str = r"Local\MacStyleIME.ElevationReady.";
+const PREFIX: &str = r"Local\LangTap.ElevationReady.";
 const TIMEOUT: u32 = 30000;
 struct Handle(HANDLE);
 impl Handle {
@@ -104,7 +104,7 @@ impl Instance {
             // process can still wait for an elevated owner's mutex with these rights.
             let h = Handle::new(CreateMutexExW(
                 null(),
-                w!(r"Global\MacStyleIME_SingleInstance"),
+                w!(r"Global\LangTap_SingleInstance"),
                 0,
                 SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
             ))?;

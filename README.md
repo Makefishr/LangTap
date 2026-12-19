@@ -6,7 +6,7 @@
 
 ## 从 2.0.0（MacStyleIME）升级
 
-3.0.0 更名为 **LangTap**，改用 Rust 和 Windows 原生控件，沿用旧版的设置目录、日志、快捷键备份和启动项标识。请先从旧版托盘退出，再运行新版 `LangTap.exe`；开启了开机自启时，启动后会自动更新启动路径（管理员模式按提示确认即可）。
+3.0.0 更名为 **LangTap**，改用 Rust 和 Windows 原生控件，使用独立的数据目录 `%LOCALAPPDATA%\LangTap` 与自启项 `LangTap`。升级前请先在旧版中关闭开机自启（或运行 `MacStyleIME.exe --uninstall`）并从托盘退出；若在旧版关闭过系统语言切换快捷键，可先在旧版恢复，或将 `%LOCALAPPDATA%\MacStyleIME` 下的 `settings.json` 与 `language_hotkeys_backup.json` 复制到 `%LOCALAPPDATA%\LangTap`。
 
 ## 开始使用
 
@@ -60,7 +60,7 @@
 
 ## 开机自启
 
-在设置中开启“开机时自动运行”并保存后，可在任务管理器的“启动应用”中找到 LangTap（为兼容旧版升级，注册表与计划任务内部键名仍沿用 `MacStyleIME`）。
+在设置中开启“开机时自动运行”并保存后，可在任务管理器的“启动应用”中找到 LangTap。
 
 - **普通模式**：登录后以普通权限运行。
 - **管理员模式**：配置时可能请求 UAC；配置成功后，登录时通过当前用户的按需计划任务启动管理员实例，不弹 UAC。任务无法运行时，本次以普通模式继续。
@@ -78,7 +78,7 @@
 
 ## 数据与隐私
 
-设置、系统快捷键备份和诊断日志保存在 `%LOCALAPPDATA%\MacStyleIME`（为兼容旧版配置沿用原目录名）。可从设置窗口点击“打开日志文件夹”访问。
+设置、系统快捷键备份和诊断日志保存在 `%LOCALAPPDATA%\LangTap`。可从设置窗口点击“打开日志文件夹”访问。
 
 - 程序没有遥测、联网、上传或自动更新逻辑。
 - 键盘钩子处理切换所需的按键状态，不记录键入文本、剪贴板或窗口标题。
@@ -100,7 +100,7 @@ LangTap.exe --help       显示帮助
 在 Windows x64 安装 Rust 稳定版（MSVC 工具链）、Visual Studio Build Tools 的 MSVC x64/x86 工具和 Windows SDK。在仓库根目录运行以下命令。
 
 ```bat
-build_ime.bat
+build.bat
 ```
 
 脚本使用 `Cargo.lock` 锁定的依赖编译，成功后将生成的 `LangTap.exe` 复制到仓库根目录并覆盖同名文件。若该文件正在运行，请先退出程序。`.cargo/config.toml` 为 x64 MSVC 目标静态链接 C 运行库。程序的图标、版本信息、中文设置窗口和 DPI 清单由 Windows 资源编译器嵌入。
@@ -122,7 +122,7 @@ cargo test --locked scheduler_read_only -- --ignored
 cargo test --locked tray_and_hook_lifecycle -- --ignored
 ```
 
-核对已有管理员自启时，可将环境变量 `LANGTAP_EXISTING_EXE`（也兼容旧名 `MACSTYLE_EXISTING_EXE`）设为已登记的程序完整路径，再执行 `cargo test --locked verify_existing_installation -- --ignored`。该测试只核对启动命令与任务定义。
+核对已有管理员自启时，可将环境变量 `LANGTAP_EXISTING_EXE` 设为已登记的程序完整路径，再执行 `cargo test --locked verify_existing_installation -- --ignored`。该测试只核对启动命令与任务定义。
 
 手工验收时，请在测试账户中检查以下行为。
 

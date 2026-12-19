@@ -45,7 +45,7 @@ pub fn dir() -> PathBuf {
             PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default())
                 .join(r"AppData\Local")
         })
-        .join("MacStyleIME")
+        .join("LangTap")
 }
 
 impl Settings {
@@ -125,10 +125,10 @@ pub fn log(text: impl std::fmt::Display) {
     let Ok(_lock) = LOCK.lock() else { return };
     let root = DIR.get_or_init(dir);
     let _ = fs::create_dir_all(root);
-    let path = root.join("ime_switcher.log");
+    let path = root.join("langtap.log");
     if fs::metadata(&path).is_ok_and(|m| m.len() >= 1024 * 1024) {
-        let prev = root.join("ime_switcher.log.1");
-        let _ = fs::rename(&prev, root.join("ime_switcher.log.2"));
+        let prev = root.join("langtap.log.1");
+        let _ = fs::rename(&prev, root.join("langtap.log.2"));
         let _ = fs::rename(&path, prev);
     }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
@@ -194,7 +194,7 @@ mod tests {
     }
     #[test]
     fn replace_existing() {
-        let path = std::env::temp_dir().join(format!("macstyle-test-{}.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("langtap-test-{}.json", std::process::id()));
         let mut s = Settings::default();
         save_json(&path, &s).unwrap();
         s.autostart = Some(true);
