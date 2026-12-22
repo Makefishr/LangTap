@@ -1,0 +1,55 @@
+import { Theme } from "Theme.slint";
+
+// A single tab stop for both the label and the custom control it operates.
+export component Hit inherits FocusScope {
+    in property <string> label;
+    out property <bool> hovered: pointer.has-hover && root.enabled;
+    out property <bool> down: (pointer.pressed && pointer.has-hover) || root.keyboard-down;
+    out property <bool> focused: root.has-focus && Theme.keyboard;
+    private property <bool> keyboard-down;
+    callback activate();
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { if (root.enabled) { root.activate(); } }
+    focus-gained(reason) => {
+        if (reason == FocusReason.tab-navigation) { Theme.keyboard = true; }
+    }
+    key-pressed(event) => {
+        if (event.text == " " || event.text == Key.Return) {
+            root.keyboard-down = true;
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (root.keyboard-down && (event.text == " " || event.text == Key.Return)) {
+            root.keyboard-down = false;
+            root.activate();
+            return accept;
+        }
+        return reject;
+    }
+    changed has-focus => {
+        if (!root.has-focus) { root.keyboard-down = false; }
+    }
+    pointer := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                Theme.keyboard = false;
+                root.focus();
+            }
+        }
+        clicked => { root.activate(); }
+    }
+}
+
+export component Ring inherits Rectangle {
+    in property <bool> active;
+    border-color: Theme.accent;
+    border-width: 2px;
+    border-radius: 9px;
+    opacity: root.active ? 1 : 0;
+    animate opacity { duration: 120ms; easing: ease-out; }
+}

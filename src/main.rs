@@ -7,6 +7,7 @@ mod registry;
 #[cfg(test)]
 mod runtime_tests;
 mod session;
+mod settings_window;
 mod startup;
 mod ui;
 

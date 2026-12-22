@@ -1,0 +1,60 @@
+import { Theme } from "Theme.slint";
+import { Hit, Ring } from "Hit.slint";
+
+export component Button inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary;
+    in property <bool> dangerous;
+    in property <bool> folder;
+    in property <bool> enabled: true;
+    out property <bool> has-key-focus: hit.has-focus;
+    public function take-focus() { hit.focus(); }
+    callback clicked();
+    forward-focus: hit;
+    height: 36px;
+    width: 82px;
+    border-radius: 8px;
+    border-width: primary || dangerous ? 0px : 1px;
+    border-color: hit.hovered ? Theme.hover-border : Theme.frame;
+    background: dangerous ? (hit.down ? Theme.close-down : Theme.close)
+        : primary ? (hit.down ? Theme.primary-down : hit.hovered ? Theme.primary-hover : Theme.primary)
+        : hit.down ? Theme.pressed : hit.hovered ? Theme.hover : Theme.surface;
+    opacity: !enabled ? 0.46 : hit.down ? 0.84 : 1;
+    drop-shadow-color: primary && enabled ? Theme.brand-shadow : Theme.shadow;
+    drop-shadow-blur: primary && enabled ? 5px : 2px;
+    drop-shadow-offset-y: 1px;
+    animate border-color, background, opacity { duration: 120ms; easing: ease-out; }
+    if root.folder: Image {
+        source: @image-url("icons/folder.svg");
+        colorize: Theme.icon;
+        x: 14px; width: 18px; height: 18px;
+    }
+    Text {
+        x: root.folder ? 22px : 0px;
+        width: parent.width - self.x;
+        text: root.label;
+        color: root.primary || root.dangerous ? Theme.white : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        font-size: 14px;
+        font-weight: root.primary ? 600 : 400;
+    }
+    Ring { x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px; active: hit.focused; }
+    hit := Hit { label: root.label; enabled: root.enabled; activate => { root.clicked(); } }
+}
+
+export component WindowButton inherits Rectangle {
+    in property <bool> close;
+    callback clicked();
+    width: 46px; height: 34px;
+    background: hit.down ? (root.close ? Theme.close-down : Theme.pressed)
+        : hit.hovered ? (root.close ? Theme.close : Theme.badge) : Theme.clear;
+    animate background { duration: 120ms; easing: ease-out; }
+    Image {
+        width: 16px; height: 16px;
+        source: root.close ? @image-url("icons/close.svg") : @image-url("icons/minimize.svg");
+        colorize: root.close && hit.hovered ? Theme.white : Theme.text;
+    }
+    Ring { x: 3px; y: 3px; width: parent.width - 6px; height: parent.height - 6px; active: hit.focused; }
+    hit := Hit { label: root.close ? "关闭" : "最小化"; activate => { root.clicked(); } }
+}

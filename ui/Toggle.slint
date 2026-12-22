@@ -1,0 +1,53 @@
+import { Theme } from "Theme.slint";
+import { Hit, Ring } from "Hit.slint";
+
+// The complete row is the target, including its optional keycap legend.
+export component Toggle inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> details;
+    in-out property <bool> checked;
+    out property <bool> tabbed: hit.focused;
+    forward-focus: hit;
+    border-radius: 11px;
+    background: hit.down ? Theme.pressed : hit.hovered ? Theme.soft : Theme.clear;
+    animate background { duration: 120ms; easing: ease-out; }
+    Image {
+        x: 19px; width: 21px; height: 21px;
+        source: root.icon; colorize: Theme.icon;
+    }
+    Text {
+        x: 54px; y: root.details ? 12px : (root.height - self.height) / 2;
+        width: root.width - 128px; height: 22px;
+        text: root.label; color: Theme.text; font-size: 14px;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        x: 54px; y: 39px; width: root.width - 128px; height: 22px;
+        @children
+    }
+    rail := Rectangle {
+        x: root.width - 59px; width: 40px; height: 20px;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: root.checked ? Theme.accent : hit.hovered ? Theme.icon : Theme.off;
+        background: root.checked ? Theme.accent : hit.hovered ? Theme.badge : Theme.clear;
+        animate background, border-color { duration: 120ms; easing: ease-out; }
+        Rectangle {
+            width: hit.down ? 16px : hit.hovered ? 14px : 12px;
+            height: hit.hovered ? 14px : 12px;
+            x: root.checked ? parent.width - 10px - self.width / 2 : 10px - self.width / 2;
+            background: root.checked ? Theme.white : Theme.off;
+            border-radius: self.height / 2;
+            animate x { duration: 150ms; easing: ease-out; }
+            animate width, height, background { duration: 120ms; easing: ease-out; }
+        }
+        Ring { width: 48px; height: 28px; border-radius: 14px; active: hit.focused; }
+    }
+    hit := Hit {
+        label: root.label;
+        accessible-role: switch;
+        accessible-checked: root.checked;
+        activate => { root.checked = !root.checked; }
+    }
+}

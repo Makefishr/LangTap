@@ -1,0 +1,82 @@
+import { Theme } from "Theme.slint";
+import { Ring } from "Hit.slint";
+import { Card } from "Card.slint";
+import { Keycap } from "Keycap.slint";
+
+export component Slider inherits FocusScope {
+    // Integer tenths prevent drift. These are the 19 existing settings, 2..=20.
+    in-out property <int> value: 10;
+    private property <length> span: self.width - 22px;
+    private property <length> fill: self.span * (self.value - 2) / 18;
+    width: 230px; height: 36px;
+    accessible-role: slider;
+    accessible-label: "长按触发时长";
+    accessible-value: root.value / 10;
+    accessible-value-minimum: 0.2;
+    accessible-value-maximum: 2;
+    accessible-value-step: 0.1;
+    accessible-action-increment => { root.change(root.value + 1); }
+    accessible-action-decrement => { root.change(root.value - 1); }
+    function change(v: int) { root.value = max(2, min(20, v)); }
+    function seek() { root.change(2 + round(18 * ((pointer.mouse-x - 11px) / root.span))); }
+    key-pressed(event) => {
+        if (event.text == Key.LeftArrow || event.text == Key.DownArrow) { root.change(root.value - 1); }
+        else if (event.text == Key.RightArrow || event.text == Key.UpArrow) { root.change(root.value + 1); }
+        else if (event.text == Key.Home) { root.change(2); }
+        else if (event.text == Key.End) { root.change(20); }
+        else if (event.text == Key.PageUp) { root.change(root.value + 2); }
+        else if (event.text == Key.PageDown) { root.change(root.value - 2); }
+        else { return reject; }
+        return accept;
+    }
+    Rectangle {
+        x: 11px; width: root.span; height: 5px; border-radius: 2.5px;
+        background: Theme.track;
+        Rectangle { x: 0; width: root.fill; border-radius: 2.5px; background: Theme.accent; }
+    }
+    Rectangle {
+        x: 11px + root.fill - self.width / 2;
+        width: pointer.pressed ? 23px : pointer.has-hover ? 21px : 20px;
+        height: self.width; border-radius: self.width / 2;
+        background: Theme.white;
+        border-color: pointer.has-hover ? Theme.accent : Theme.key-line;
+        border-width: 1px;
+        drop-shadow-color: Theme.floating;
+        drop-shadow-blur: 4px; drop-shadow-offset-y: 1px;
+        animate width, border-color { duration: 120ms; easing: ease-out; }
+        Ring { width: 28px; height: 28px; border-radius: 14px; active: root.has-focus && Theme.keyboard; }
+    }
+    pointer := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                Theme.keyboard = false;
+                root.focus();
+                root.seek();
+            }
+        }
+        moved => { if (self.pressed) { root.seek(); } }
+    }
+}
+
+export component DurationCard inherits Card {
+    in-out property <int> value: 10;
+    private property <string> seconds: "\{floor(value / 10)}.\{mod(value, 10)} 秒";
+    height: 106px;
+    forward-focus: slider;
+    Image { x: 20px; y: 20px; source: @image-url("icons/timer.svg"); width: 22px; height: 22px; colorize: Theme.icon; }
+    Text { x: 55px; y: 0px; width: 122px; height: 62px; text: "长按触发时长"; font-size: 14px; color: Theme.text; vertical-alignment: center; }
+    slider := Slider { x: 178px; y: 13px; value <=> root.value; }
+    Rectangle {
+        x: parent.width - self.width - 20px; y: 16px; width: 72px; height: 30px; border-radius: 15px;
+        background: Theme.active-bg;
+        Text { text: root.seconds; color: Theme.active-text; font-size: 14px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    Rectangle {
+        x: 1px; y: 62px; width: root.width - 2px; height: 43px;
+        border-bottom-left-radius: 11px; border-bottom-right-radius: 11px;
+        background: Theme.soft;
+        Keycap { x: 19px; label: "CapsLock"; }
+        Text { x: 98px; width: parent.width - 112px; text: "按住 \{root.seconds}开启大写锁定"; font-size: 12px; color: Theme.muted; vertical-alignment: center; }
+    }
+}

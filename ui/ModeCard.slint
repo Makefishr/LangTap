@@ -1,0 +1,68 @@
+import { Theme } from "Theme.slint";
+import { Card } from "Card.slint";
+import { Hit, Ring } from "Hit.slint";
+
+export component ModeCard inherits Rectangle {
+    in property <bool> pinyin;
+    in property <bool> selected;
+    callback choose();
+    height: 140px;
+    forward-focus: hit;
+    panel := Card {
+        y: hit.down ? 1px : hit.hovered && !root.selected ? -1px : 0px;
+        border-width: root.selected ? 2px : 1px;
+        border-color: root.selected ? Theme.accent : hit.hovered ? Theme.hover-border : Theme.hairline;
+        background: hit.down ? Theme.active-bg : root.selected ? Theme.selected : Theme.surface;
+        drop-shadow-blur: hit.hovered ? 6px : 3px;
+        animate y, drop-shadow-blur { duration: 120ms; easing: ease-out; }
+
+        if !root.pinyin: Image {
+            y: 23px; width: 38px; height: 38px;
+            source: @image-url("icons/keyboard.svg");
+            colorize: root.selected ? Theme.accent : Theme.icon;
+        }
+        if root.pinyin: Text {
+            text: "中 / EN";
+            color: root.selected ? Theme.accent : Theme.icon;
+            font-size: 24px; font-weight: 650;
+            y: 23px; height: 38px;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+        Text {
+            y: 68px; height: 23px;
+            text: root.pinyin ? "仅切换中英模式" : "切换输入法";
+            color: root.selected ? Theme.active-text : Theme.text;
+            font-size: 15px; font-weight: 600;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+        if root.pinyin: Text {
+            y: 96px; height: 20px; text: "微软拼音内切换";
+            color: Theme.muted; font-size: 12px;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+        if !root.pinyin: HorizontalLayout {
+            y: 96px; height: 20px; width: 100%; spacing: 6px; alignment: center;
+            Text { text: "英文键盘"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+            Image { width: 14px; source: @image-url("icons/exchange.svg"); colorize: Theme.muted; image-fit: contain; }
+            Text { text: "微软拼音"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+        }
+        Rectangle {
+            property <float> amount: root.selected ? 1 : 0;
+            animate amount { duration: 150ms; easing: ease-out; }
+            x: parent.width - 24px - self.width / 2; y: 24px - self.height / 2;
+            width: 12px + self.amount * 8px; height: self.width;
+            border-radius: self.height / 2;
+            opacity: self.amount;
+            background: Theme.accent;
+            Image {
+                source: @image-url("icons/check.svg"); colorize: Theme.white;
+                width: parent.width * 0.78; height: self.width;
+            }
+        }
+    }
+    Ring { x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px; border-radius: 15px; active: hit.focused; }
+    hit := Hit {
+        label: root.pinyin ? "仅切换中英模式" : "切换输入法";
+        activate => { root.choose(); }
+    }
+}

@@ -124,35 +124,159 @@ pub fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
     result
 }
 
+const LOG_LIMIT: u64 = 1024 * 1024;
+// Serializes writes and lets the settings window open the last successful destination.
+static LOG_DIR: Mutex<Option<&'static Path>> = Mutex::new(None);
+
+pub fn log_dir() -> io::Result<&'static Path> {
+    LOG_DIR
+        .lock()
+        .map_err(|_| io::Error::other("无法获取日志位置"))?
+        .ok_or_else(|| io::Error::other("尚未成功写入日志，请检查目录权限"))
+}
+
+fn append_log(root: &Path, entry: &str) -> io::Result<()> {
+    let path = root.join("langtap.log");
+    let open = || OpenOptions::new().create(true).append(true).open(&path);
+    let rotate = || {
+        // Replace the single backup in one rename, including on Windows.
+        fs::rename(&path, root.join("langtap.log.1"))?;
+        // An older build may have kept a second generation in this directory.
+        // Only retire it once the new backup is in place.
+        let _ = fs::remove_file(root.join("langtap.log.2"));
+        open()
+    };
+    let mut file = open()?;
+    let mut size = file.metadata()?.len();
+    if size >= LOG_LIMIT {
+        // Existing full log, or a previous rotation was blocked by another program.
+        drop(file);
+        file = rotate()?;
+        size = 0;
+    }
+    file.write_all(entry.as_bytes())?;
+    if size + entry.len() as u64 >= LOG_LIMIT {
+        // Keep each record intact. The write already succeeded, so a failed rename
+        // must not cause a duplicate record in the fallback directory.
+        drop(file);
+        let _ = rotate();
+    }
+    Ok(())
+}
+
+fn write_log<'a>(exe: Option<&'a Path>, fallback: &'a Path, entry: &str) -> io::Result<&'a Path> {
+    if let Some(root) = exe.and_then(Path::parent)
+        && append_log(root, entry).is_ok()
+    {
+        return Ok(root);
+    }
+    fs::create_dir_all(fallback)?;
+    append_log(fallback, entry)?;
+    Ok(fallback)
+}
+
 pub fn log(text: impl std::fmt::Display) {
     if cfg!(test) {
         return;
     }
-    static LOCK: Mutex<()> = Mutex::new(());
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    let Ok(_lock) = LOCK.lock() else { return };
-    let root = DIR.get_or_init(dir);
-    let _ = fs::create_dir_all(root);
-    let path = root.join("langtap.log");
-    if fs::metadata(&path).is_ok_and(|m| m.len() >= 1024 * 1024) {
-        let prev = root.join("langtap.log.1");
-        let _ = fs::rename(&prev, root.join("langtap.log.2"));
-        let _ = fs::rename(&path, prev);
-    }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let mut t = Default::default();
-        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
-        let _ = writeln!(
-            f,
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {text}",
-            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
-        );
+    static EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static FALLBACK: OnceLock<PathBuf> = OnceLock::new();
+    let exe = EXE.get_or_init(|| std::env::current_exe().ok()).as_deref();
+    let Ok(mut last) = LOG_DIR.lock() else { return };
+    let mut t = Default::default();
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    let entry = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {text}\n",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    );
+    if let Ok(root) = write_log(exe, FALLBACK.get_or_init(dir), &entry) {
+        *last = Some(root);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn log_test_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(temporary_name(0));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn logs_rotate_at_one_mib_and_replace_the_only_backup() {
+        let root = log_test_dir();
+        let exe = root.join("LangTap.exe");
+        let fallback = root.join("AppData");
+        let current = root.join("langtap.log");
+        let backup = root.join("langtap.log.1");
+        let write = |text: &str| {
+            assert_eq!(write_log(Some(&exe), &fallback, text).unwrap(), root);
+        };
+        write(&"a".repeat(LOG_LIMIT as usize - 1));
+        assert!(!backup.exists());
+        fs::write(root.join("langtap.log.2"), "legacy").unwrap();
+        write("\n");
+        assert_eq!(fs::metadata(&backup).unwrap().len(), LOG_LIMIT);
+        assert_eq!(fs::metadata(&current).unwrap().len(), 0);
+        assert!(!root.join("langtap.log.2").exists());
+        write(&"b".repeat(LOG_LIMIT as usize - 2));
+        write("切换\n");
+        let previous = fs::read_to_string(&backup).unwrap();
+        assert!(previous.starts_with('b') && previous.ends_with("切换\n"));
+        write("next\n");
+        assert_eq!(fs::read_to_string(current).unwrap(), "next\n");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn logs_use_appdata_only_when_needed_and_preserve_existing_files() {
+        let root = log_test_dir();
+        let fallback = root.join("user");
+        let exe = root.join("LangTap.exe");
+        let current = root.join("langtap.log");
+        // A directory in place of the log blocks writes even for elevated tests.
+        fs::create_dir(&current).unwrap();
+        assert_eq!(
+            write_log(Some(&exe), &fallback, "first\n").unwrap(),
+            fallback
+        );
+        assert_eq!(write_log(None, &fallback, "second\n").unwrap(), fallback);
+        fs::remove_dir(&current).unwrap();
+        let full = vec![b'x'; LOG_LIMIT as usize];
+        fs::write(&current, &full).unwrap();
+        assert_eq!(write_log(Some(&exe), &fallback, "new\n").unwrap(), root);
+        assert_eq!(fs::read(root.join("langtap.log.1")).unwrap(), full);
+        assert_eq!(fs::read_to_string(current).unwrap(), "new\n");
+        assert_eq!(
+            fs::read_to_string(fallback.join("langtap.log")).unwrap(),
+            "first\nsecond\n"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn blocked_rotation_retries_without_repeating_a_written_entry() {
+        let root = log_test_dir();
+        let exe = root.join("LangTap.exe");
+        let fallback = root.join("user");
+        let backup = root.join("langtap.log.1");
+        fs::create_dir(&backup).unwrap();
+        let entry = "x".repeat(LOG_LIMIT as usize);
+        assert_eq!(write_log(Some(&exe), &fallback, &entry).unwrap(), root);
+        assert!(!fallback.exists());
+        fs::remove_dir(&backup).unwrap();
+        assert_eq!(write_log(Some(&exe), &fallback, "after\n").unwrap(), root);
+        assert_eq!(fs::read_to_string(backup).unwrap(), entry);
+        assert_eq!(
+            fs::read_to_string(root.join("langtap.log")).unwrap(),
+            "after\n"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn long_press_settings() {
         assert_eq!(decode(b"{}").unwrap().long_press_ms, 1000);

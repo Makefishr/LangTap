@@ -1,0 +1,287 @@
+import { Theme } from "Theme.slint";
+import { Button, WindowButton } from "Button.slint";
+import { ModeCard } from "ModeCard.slint";
+import { Card } from "Card.slint";
+import { Toggle } from "Toggle.slint";
+import { DurationCard } from "Slider.slint";
+import { Keycap } from "Keycap.slint";
+import { Hero, Brand } from "Hero.slint";
+
+export { Theme }
+export struct Preferences {
+    pinyin: bool,
+    duration: int,
+    hotkeys: bool,
+    block-space: bool,
+    admin: bool,
+    startup: bool,
+}
+
+component Heading inherits Text {
+    x: 0; width: 100%; horizontal-alignment: left;
+    height: 22px; font-weight: 600; font-size: 15px;
+    color: Theme.text; vertical-alignment: center;
+}
+component Line inherits Rectangle {
+    height: 1px; x: 20px; width: 472px; background: Theme.divider;
+}
+
+export component SettingsWindow inherits Window {
+    no-frame: true;
+    width: 560px; height: 740px;
+    title: "LangTap 设置";
+    icon: Theme.brand;
+    background: Theme.clear;
+    default-font-family: Theme.ui;
+    default-font-size: 14px;
+    in property <string> version;
+    in property <bool> elevated;
+    in property <bool> blocked;
+    in-out property <string> failure;
+    in-out property <bool> saved;
+    in-out property <bool> busy;
+    private property <Preferences> baseline;
+    private property <bool> pinyin;
+    out property <Preferences> draft: {
+        pinyin: root.pinyin, duration: duration.value, hotkeys: shortcuts.checked,
+        block-space: space.checked, admin: admin.checked, startup: startup.checked,
+    };
+    out property <bool> dirty: root.draft != root.baseline;
+    out property <bool> needs-admin: admin.checked && !root.elevated;
+    out property <bool> confirming;
+    out property <bool> restart;
+    private property <bool> exiting;
+    private property <string> hint: root.failure != "" ? root.failure
+        : root.dirty && root.needs-admin ? "保存后将以管理员身份重新启动"
+        : root.elevated && !admin.checked && root.baseline.admin ? "下次启动将使用普通模式。"
+        : root.blocked && !startup.checked ? "Windows 已禁用本程序自启。重新勾选后保存即可启用。"
+        : startup.checked && !root.baseline.startup && admin.checked ? "将创建计划任务，请确保普通用户无法修改程序及其目录。"
+        : startup.checked && !root.baseline.startup ? "保存后将在 Windows 启动应用中启用本程序。"
+        : root.baseline.hotkeys && !shortcuts.checked ? "将恢复原有系统快捷键，必要时请注销后重新登录。" : "";
+    callback minimize();
+    callback drag();
+    callback open-logs();
+    callback commit();
+    callback dismiss(bool);
+
+    public function load-values(v: Preferences) {
+        root.baseline = v;
+        root.pinyin = v.pinyin;
+        duration.value = v.duration;
+        shortcuts.checked = v.hotkeys;
+        space.checked = v.block-space;
+        admin.checked = v.admin;
+        startup.checked = v.startup;
+        root.failure = "";
+    }
+    public function request-close(exit-app: bool) {
+        if (root.busy) { return; }
+        if (!root.dirty) { root.dismiss(exit-app); return; }
+        root.exiting = exit-app;
+        root.restart = false;
+        root.confirming = true;
+        keep.take-focus();
+    }
+    public function request-save() {
+        if (root.dirty && !root.busy && !root.confirming) {
+            if (root.needs-admin) {
+                root.restart = true;
+                root.confirming = true;
+                keep.take-focus();
+            } else { root.commit(); }
+        }
+    }
+    function stay() { root.confirming = false; scope.focus(); }
+    function confirm() {
+        root.stay();
+        if (root.restart) { root.commit(); }
+        else { root.dismiss(root.exiting); }
+    }
+    changed dirty => { if (root.dirty) { root.saved = false; } }
+
+    // The blurred footer overlaps the scrolling viewport. Include it when
+    // revealing rows reached by Tab, even after a warning changes its height.
+    private property <bool> bottom-focus: admin.tabbed || startup.tabbed;
+    changed bottom-focus => {
+        if (root.bottom-focus) { root.reveal-bottom(); }
+    }
+    function reveal-bottom() {
+        scroll.scroll-to({ x: 0px, y: scroll.content-height - scroll.height }, ScrollBehavior.instant);
+    }
+
+    forward-focus: scope;
+    scope := FocusScope {
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if (event.text == Key.Tab) { Theme.keyboard = true; }
+            if (event.text == Key.Escape) {
+                if (!event.repeat) {
+                    if (root.confirming) { root.stay(); } else { root.request-close(false); }
+                }
+                return accept;
+            }
+            if (event.modifiers.control && (event.text == "s" || event.text == "S")) {
+                if (!event.repeat) { root.request-save(); }
+                return accept;
+            }
+            if (root.confirming && event.text == Key.Tab) {
+                if (keep.has-key-focus) { proceed.take-focus(); } else { keep.take-focus(); }
+                return accept;
+            }
+            return reject;
+        }
+        key-pressed(event) => {
+            if (root.confirming) { return accept; }
+            if (event.text == Key.PageDown || event.text == Key.End) { scroll.content-y = scroll.height - scroll.content-height; return accept; }
+            if (event.text == Key.PageUp || event.text == Key.Home) { scroll.content-y = 0; return accept; }
+            return reject;
+        }
+
+        Rectangle { background: Theme.canvas; }
+        Rectangle {
+            y: 0; height: 160px;
+            background: @radial-gradient(ellipse 360px 160px at 67px 0px, Theme.blue.with-alpha(8%), Theme.clear);
+        }
+        Rectangle {
+            y: 0; height: 160px;
+            background: @radial-gradient(ellipse 336px 160px at 476px 0px, Theme.violet.with-alpha(8%), Theme.clear);
+        }
+
+        Rectangle {
+            y: 0; height: 36px;
+            Brand { x: 14px; width: 16px; height: 16px; }
+            Text { x: 38px; width: 160px; text: "LangTap  设置"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+            TouchArea {
+                x: 0; width: parent.width - 92px;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) { root.drag(); }
+                }
+            }
+            WindowButton { x: parent.width - 92px; y: 0; clicked => { root.minimize(); } }
+            WindowButton { x: parent.width - 46px; y: 0; close: true; clicked => { root.request-close(false); } }
+        }
+
+        scroll := Flickable {
+            x: 0; y: 36px; width: root.width; height: root.height - self.y;
+            content-width: self.width; content-height: 778px + footer.height;
+            mouse-drag-pan-enabled: false;
+            body := Rectangle {
+                x: 24px; y: 0; width: root.width - 48px; height: 778px;
+                Hero { y: 0; version: root.version; admin: root.elevated; }
+                Heading { y: 117px; text: "切换方式"; }
+                ModeCard {
+                    x: 0; y: 150px; width: (body.width - 14px) / 2;
+                    selected: !root.pinyin;
+                    choose => { root.pinyin = false; }
+                }
+                ModeCard {
+                    x: (body.width + 14px) / 2; y: 150px; width: (body.width - 14px) / 2;
+                    selected: root.pinyin; pinyin: true;
+                    choose => { root.pinyin = true; }
+                }
+                duration := DurationCard { y: 304px; }
+                Heading { y: 431px; text: "快捷键"; }
+                Card {
+                    y: 464px; height: 149px;
+                    shortcuts := Toggle {
+                        x: 1px; y: 1px; width: parent.width - 2px; height: 73px;
+                        icon: @image-url("icons/keyboard-off.svg"); label: "关闭系统切换快捷键"; details: true;
+                        ctrl := Keycap { x: 0; label: "Ctrl+Shift"; }
+                        Text { x: ctrl.width + 8px; text: "与"; width: 13px; font-size: 12px; color: Theme.muted; vertical-alignment: center; }
+                        Keycap { x: ctrl.width + 29px; label: "Alt+Shift"; }
+                    }
+                    Line { y: 74px; }
+                    space := Toggle {
+                        x: 1px; y: 75px; width: parent.width - 2px; height: 73px;
+                        icon: @image-url("icons/shield-check.svg"); label: "拦截 Ctrl+Space"; details: true;
+                        win := Keycap { x: 0; label: "Win+Space"; }
+                        Text { x: win.width + 8px; width: 150px; text: "始终拦截"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                    }
+                }
+                Heading { y: 634px; text: "运行与启动"; }
+                Card {
+                    y: 664px; height: 99px;
+                    admin := Toggle {
+                        x: 1px; y: 1px; width: parent.width - 2px; height: 48px;
+                        icon: @image-url("icons/shield.svg"); label: "以管理员身份运行";
+                    }
+                    Line { y: 49px; }
+                    startup := Toggle {
+                        x: 1px; y: 50px; width: parent.width - 2px; height: 48px;
+                        icon: @image-url("icons/power.svg"); label: "开机自动启动";
+                    }
+                }
+            }
+        }
+        // The thumb shares the Flickable's offset. The footer covers the scrolled content.
+        bar := Rectangle {
+            x: root.width - 14px; y: 42px; width: 12px; height: footer.y - self.y - 6px;
+            private property <length> travel: self.height - thumb.height;
+            private property <length> range: scroll.content-height - scroll.height;
+            thumb := Rectangle {
+                width: handle.has-hover || handle.pressed ? 6px : 4px;
+                height: bar.height * (bar.height / (bar.height + bar.range));
+                y: clamp(-scroll.content-y / bar.range, 0, 1) * bar.travel;
+                border-radius: self.width / 2; background: Theme.scroll;
+                opacity: handle.pressed ? 1 : handle.has-hover ? 0.9 : 0.5;
+                animate width, opacity { duration: 120ms; easing: ease-out; }
+            }
+            handle := TouchArea {
+                private property <length> grab;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) {
+                        self.grab = self.mouse-y >= thumb.y && self.mouse-y <= thumb.y + thumb.height ? self.mouse-y - thumb.y : thumb.height / 2;
+                        scroll.content-y = -bar.range * clamp((self.mouse-y - self.grab) / bar.travel, 0, 1);
+                    }
+                }
+                moved => { if (self.pressed) { scroll.content-y = -bar.range * clamp((self.mouse-y - self.grab) / bar.travel, 0, 1); } }
+            }
+        }
+
+        footer := Rectangle {
+            y: root.height - self.height; height: 70px + (root.hint == "" ? 0px : notice.height + 5px);
+            changed height => {
+                if (root.bottom-focus || scroll.content-y < -130px) { root.reveal-bottom(); }
+            }
+            background: Theme.glass; backdrop-blur: 9px;
+            Rectangle { height: 1px; y: 0; background: Theme.frame; }
+            TouchArea { }
+            notice := Text {
+                x: 24px; y: 10px; width: root.width - 48px; height: min(112px, self.preferred-height);
+                text: root.hint; wrap: word-wrap; font-size: 12px;
+                color: root.failure != "" ? Theme.danger : Theme.muted;
+            }
+            Button { x: 24px; y: parent.height - 53px; width: 122px; label: "打开日志"; folder: true; clicked => { root.open-logs(); } }
+            Rectangle {
+                x: 162px; y: parent.height - 53px; width: 115px; height: 36px;
+                opacity: root.saved && !root.dirty && root.failure == "" ? 1 : 0;
+                animate opacity { duration: 180ms; easing: ease-out; }
+                Image { x: 0; width: 17px; height: 17px; source: @image-url("icons/check.svg"); colorize: Theme.ok; }
+                Text { x: 20px; text: "已保存"; color: Theme.ok; font-size: 13px; vertical-alignment: center; }
+            }
+            Button { x: 358px; y: parent.height - 53px; label: "取消"; clicked => { root.request-close(false); } }
+            Button {
+                x: 452px; y: parent.height - 53px; width: 84px;
+                label: "保存"; primary: true; enabled: root.dirty && !root.busy;
+                clicked => { root.request-save(); }
+            }
+        }
+
+        Rectangle {
+            visible: root.confirming;
+            background: Theme.backdrop;
+            TouchArea { }
+            Card {
+                width: 356px; height: 166px;
+                drop-shadow-color: Theme.floating; drop-shadow-offset-y: 10px; drop-shadow-blur: 26px;
+                Heading { x: 24px; y: 23px; width: 310px; text: root.restart ? "将以管理员身份重新启动" : "放弃未保存的更改？"; font-size: 17px; }
+                Text {
+                    x: 24px; y: 54px; width: 310px; height: 46px; color: Theme.muted; font-size: 13px; wrap: word-wrap;
+                    text: root.restart ? "保存后 Windows 将请求授权。取消授权后，程序会继续以普通模式运行。" : "放弃后，本次修改将不会保存。";
+                }
+                keep := Button { x: 136px; y: 107px; width: 96px; label: root.restart ? "取消" : "继续编辑"; clicked => { root.stay(); } }
+                proceed := Button { x: 242px; y: 107px; width: 92px; label: root.restart ? "保存并重启" : "放弃"; primary: root.restart; dangerous: !root.restart; clicked => { root.confirm(); } }
+            }
+        }
+    }
+}

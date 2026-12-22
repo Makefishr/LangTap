@@ -2,6 +2,8 @@
 /dist/
 *.exe
 *.log
+langtap.log.1
+langtap.log.2
 .env
 .mcp.json
 .claude/

@@ -1,20 +1,20 @@
 # LangTap
 
-用 `CapsLock` 在 Windows 10/11 上像 macOS 一样切换中英文：**短按切换中英文，长按开启大写锁定**。纯 Rust + Windows 原生接口实现，单文件约 **500 KB**，常驻系统托盘，无需安装。
+用 `CapsLock` 在 Windows 10/11 上像 macOS 一样切换中英文：**短按切换中英文，长按开启大写锁定**。Rust + Slint 设置窗口，单文件约 **9 MiB**，常驻系统托盘，无需安装。
 
 [![Release](https://img.shields.io/github/v/release/Makefishr/LangTap?style=flat-square)](https://github.com/Makefishr/LangTap/releases/latest)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)
-![Rust](https://img.shields.io/badge/Rust-Win32%20Native-DEA584?style=flat-square)
+![Rust](https://img.shields.io/badge/Rust-Slint%20%2B%20Win32-DEA584?style=flat-square)
 [![License](https://img.shields.io/github/license/Makefishr/LangTap?style=flat-square)](LICENSE)
 
 [下载最新版](https://github.com/Makefishr/LangTap/releases/latest) · [更新记录](https://github.com/Makefishr/LangTap/releases) · [从旧版升级](#从旧版升级)
 
 ## 特性一览
 
-- **极致轻量**：纯 Rust 静态编译，无 Python / .NET / WebView 运行时依赖，单文件约 500 KB，冷启动快、后台常驻内存极低。
-- **macOS 风格手感**：短按 `CapsLock` 切中英文，按住约 1.0 秒（默认，可在设置中调整为 0.2–2.0 秒）松开点亮大写锁定，再次按下关闭大写。
+- **单文件运行**。程序内嵌设置界面和图标。打开设置时才创建窗口，关闭后继续在托盘运行。
+- **macOS 风格手感**：短按 `CapsLock` 切换中英文。按住满 1.0 秒（默认）即开启大写锁定，看到指示灯亮起就可以松手。再按一次关闭大写。
 - **双模式切换**：支持「切换键盘输入法（美式英文 ↔ 微软拼音）」和「仅切换微软拼音内部中/英文状态」。
-- **原生界面与托盘**：Windows 原生设置窗口，支持高分屏（Per-Monitor V2）与系统浅色/深色主题实时跟随；Explorer 重启后自动恢复托盘图标。
+- **浅色与深色主题**。设置窗口跟随 Windows 外观，支持高分屏（Per-Monitor V2）。Windows 11 上启用 Mica，Windows 10 使用纯色背景。Explorer 重启后自动恢复托盘图标。
 - **管理员窗口兼容 & 登录免 UAC**：可在管理员 CMD / Terminal 等提权窗口中正常切换，开启管理员自启后登录时静默拉起、不弹 UAC。
 - **系统快捷键可逆管理**：自动备份并可关闭 Windows 默认的 `Ctrl+Shift` / `Alt+Shift` 语言切换，关闭选项即可无损恢复原值。
 - **零遥测**：不联网、不收集按键文本、不读取剪贴板或窗口标题。
@@ -34,7 +34,7 @@
 | 操作 | 效果 |
 | --- | --- |
 | 短按 `CapsLock` | 按所选方式切换中英文 |
-| 按住 `CapsLock` 约 1.0 秒（默认，可在设置中调整为 0.2–2.0 秒）后松开 | 开启大写锁定，点亮 CapsLock 指示灯 |
+| 按住 `CapsLock` 达到设定时长 | 立即开启大写锁定并点亮指示灯，继续按住或松手都不会再次触发 |
 | 大写锁定时再按 `CapsLock` | 关闭大写锁定 |
 
 程序运行时始终拦截 `Win+Space`。常规 Shift 组合键完全不受影响（如 `Shift+1`、`Ctrl+Shift+T`、`Ctrl+Shift+Esc`）；`Ctrl+Shift+Space` 与 `Ctrl+Alt+Space` 始终放行。
@@ -49,14 +49,16 @@
 
 ## 设置说明
 
+双击托盘图标或从右键菜单选择「设置…」。滚动中间区域可查看「运行与启动」。再次打开会恢复已有窗口并保留编辑内容。用 `Tab` 切换焦点，方向键微调时长，`Ctrl+S` 保存，`Esc` 取消。关闭窗口前，如有未保存的更改，程序会先请你确认。
+
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | 输入法切换方式 | 切换键盘输入法 | 在上述两种切换方式之间二选一 |
-| 长按触发时长 | 1.0 秒 | 拖动滑块在 0.2–2.0 秒之间调节，每格 0.1 秒；保存后立即生效 |
-| 关闭系统语言切换快捷键 | 开启 | 关闭 Windows 的 `Ctrl+Shift` / `Alt+Shift` 切换；取消勾选后恢复原系统设置 |
+| 长按触发 | 1.0 秒 | 可在 0.2–2.0 秒之间调节，每格 0.1 秒。保存后从下一次按下 `CapsLock` 起生效 |
+| 关闭系统切换快捷键 | 开启 | 关闭 Windows 的 `Ctrl+Shift` / `Alt+Shift` 切换；取消勾选后恢复原系统设置 |
 | 拦截 `Ctrl+Space` | 开启 | 关闭后可在 IDE / 编辑器中正常使用 `Ctrl+Space` 补全代码 |
 | 以管理员身份运行 | 关闭 | 用于在管理员权限运行的应用中切换输入法 |
-| 开机时自动运行 | 关闭 | 登录当前 Windows 用户后自动启动，显示在任务管理器的「启动应用」中 |
+| 开机自动启动 | 关闭 | 登录当前 Windows 用户后自动启动，显示在任务管理器的「启动应用」中 |
 
 - **系统快捷键恢复**：语言切换快捷键属于 Windows 系统设置，退出 LangTap 后仍会保留。首次修改前程序会自动备份原值至 `%LOCALAPPDATA%\LangTap\language_hotkeys_backup.json`，恢复完成前请保留该备份文件。若系统提示尚未立即生效，注销后重新登录即可；备份丢失时可到 Windows「高级键盘设置」中手动重新指定。
 - **保存反馈**：保存时若某项系统操作未生效，窗口会明确提示具体原因，请按提示处理后重新保存。
@@ -65,7 +67,7 @@
 
 ### 管理员模式
 
-仅在管理员权限运行的 CMD、Windows Terminal、编辑器或其他提权窗口中无法切换输入法时，再勾选「以管理员身份运行」。设置窗口右上角会实时显示当前实际运行模式（`当前为普通模式` / `当前为管理员模式`）。
+仅在管理员权限运行的 CMD、Windows Terminal、编辑器或其他提权窗口中无法切换输入法时，再勾选「以管理员身份运行」。设置窗口右上角会实时显示当前实际运行模式（`普通模式` / `管理员模式`）。
 
 - 首次开启时会请求 UAC 授权；取消或启动失败时，程序自动保留普通模式继续运行。
 - 取消勾选管理员模式后，当前管理员实例会继续运行，下次启动起改用普通模式。
@@ -100,11 +102,14 @@
 
 ## 数据与隐私
 
-所有本地数据均保存在 `%LOCALAPPDATA%\LangTap`（可在设置窗口点击「打开日志文件夹」直达）：
+诊断日志 `langtap.log` 默认写在 `LangTap.exe` 所在目录。移动程序后，从新位置运行即可。若该目录无法写入，日志会回退到 `%LOCALAPPDATA%\LangTap`。在设置窗口点击「打开日志」可直达最近一次成功写入的目录。
+
+日志达到 1 MiB 时，程序会写完当前这条记录，再将文件改名为 `langtap.log.1`，替换上一次备份。轮转成功后会清理同目录下旧版遗留的 `langtap.log.2`，只保留一份备份。AppData 中的历史日志不会自动迁移。
+
+以下文件仍保存在 `%LOCALAPPDATA%\LangTap`：
 
 - `settings.json` — 用户偏好设置（原子写入，文件损坏时保留原文件并提示路径，不会静默覆盖）
 - `language_hotkeys_backup.json` — 修改系统语言切换快捷键前的原始注册表备份
-- `langtap.log`（及滚动备份 `.1` / `.2`）— 诊断日志
 
 隐私承诺：
 - 无遥测、无联网、无自动更新。
@@ -127,7 +132,7 @@ LangTap.exe --help       显示帮助信息
 ### 环境要求
 
 - Windows 10/11 x64
-- Rust 稳定版（`x86_64-pc-windows-msvc` 工具链）
+- Rust 稳定版（`x86_64-pc-windows-msvc` 工具链，1.95 或更新版本）
 - Visual Studio Build Tools（MSVC x64/x86 工具集与 Windows SDK）
 
 ### 编译发布版
@@ -138,9 +143,11 @@ LangTap.exe --help       显示帮助信息
 build.bat
 ```
 
-脚本按 `Cargo.lock` 锁定依赖编译，并通过 `.cargo/config.toml` 静态链接 CRT，由 `build.rs` 嵌入 `res/` 下的图标、版本信息、中文设置对话框与 Per-Monitor V2 DPI 清单，最终将 `LangTap.exe` 输出到仓库根目录（若当前正在运行请先退出）。
+脚本按 `Cargo.lock` 锁定依赖编译，并通过 `.cargo/config.toml` 静态链接 CRT。`build.rs` 编译设置界面，使用设置页的 `ui/icons/globe.svg` 自动生成 EXE、托盘和窗口共用的多尺寸图标，并嵌入版本信息、消息窗口与 Per-Monitor V2 DPI 清单。最终将 `LangTap.exe` 输出到仓库根目录（若当前正在运行请先退出）。
 
 ### 开发与测试
+
+[设置窗口与托盘接入说明](docs/settings-window.md) 包含打开入口、窗口复用、保存路径和预览方法。
 
 ```powershell
 cargo fmt --check
@@ -148,7 +155,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-常规单元测试使用内存模拟自启、提权与系统快捷键，在临时目录验证配置读写，设置窗口保持隐藏，不会读写本机注册表或连接任务计划服务。
+常规单元测试使用内存模拟自启、提权与系统快捷键，在临时目录验证配置读写，不会读写本机注册表或连接任务计划服务。
 
 <details>
 <summary>集成测试与手工验收清单（点击展开）</summary>
@@ -162,6 +169,9 @@ cargo test --locked scheduler_read_only -- --ignored
 # 在带资源管理器的交互桌面上测试托盘与钩子生命周期（测试钩子放行所有按键）
 cargo test --locked tray_and_hook_lifecycle -- --ignored
 
+# 使用独立草稿验证设置窗口，模拟键盘、点击、主题与保存，不写入真实设置
+cargo test --locked settings_interaction -- --ignored --test-threads=1
+
 # 只读核对已登记的管理员自启命令与计划任务 XML
 $env:LANGTAP_EXISTING_EXE = "C:\Program Files\LangTap\LangTap.exe"
 cargo test --locked verify_existing_installation -- --ignored
@@ -169,7 +179,7 @@ cargo test --locked verify_existing_installation -- --ignored
 
 手工验收建议在测试账户中核对以下场景：
 
-- 短按切换、长按 1.0 秒（默认，可在设置中调整为 0.2–2.0 秒）点亮大写灯、再按关闭大写（分别测试普通编辑器、系统对话框与旧版控制台）。
+- 短按 `CapsLock` 切换中英文。分别设置 0.2、1.0、2.0 秒，确认按满对应时长时指示灯在松手前亮起，继续按住和松手时大写保持开启，再按一次关闭。分别在普通编辑器、系统对话框与旧版控制台中验证。
 - 微软拼音内部中英文来回切换，确认 `Ctrl+Shift+Space` 仍可用。
 - 关闭系统快捷键后再恢复，核对注册表原值及备份文件；模拟重载失败时保留备份。
 - 分别取消、允许 UAC 请求，确认托盘与单实例交接；在任务管理器禁用启动项后保存其他设置，确认自启保持禁用。
@@ -180,3 +190,7 @@ cargo test --locked verify_existing_installation -- --ignored
 ## License
 
 [MIT](LICENSE)
+
+[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev/)
+
+设置界面使用 [Slint](https://slint.dev/)，参见 [Slint 桌面应用许可](https://github.com/slint-ui/slint/blob/master/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md)。

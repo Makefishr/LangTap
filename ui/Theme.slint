@@ -1,0 +1,54 @@
+export global Theme {
+    in-out property <bool> dark: false;
+    in-out property <bool> mica: false;
+    in-out property <bool> keyboard: false;
+
+    out property <string> ui: "Microsoft YaHei UI";
+    out property <string> latin: "Segoe UI Variable";
+    out property <string> mono: "Consolas";
+
+    out property <color> clear: transparent;
+    out property <color> white: #fff;
+    out property <color> base: dark ? #151820 : #f5f6fa;
+    out property <color> canvas: mica ? base.with-alpha(96%) : base;
+    out property <color> surface: dark ? #21252f : white;
+    out property <color> soft: dark ? #292e3a : #f7f8fb;
+    out property <color> hairline: dark ? #363b48 : #e8eaf0;
+    out property <color> divider: dark ? #343945 : #eceef3;
+    out property <color> frame: dark ? #464d5d : #dce0e9;
+    out property <color> shadow: dark ? #0000002b : #0000000a;
+    out property <color> floating: #0c193638;
+    out property <color> brand-shadow: #4b67ef42;
+    out property <color> backdrop: dark ? #05091388 : #12203a4d;
+    out property <color> glass: dark ? #1c202aef : #fffffff0;
+    out property <color> text: dark ? #f3f5fb : #191e2b;
+    out property <color> muted: dark ? #aeb7ca : #6b7280;
+    out property <color> icon: dark ? #b9c5da : #56657e;
+    out property <color> badge: dark ? #343948 : #e8ebf2;
+    out property <color> badge-text: dark ? #c2cbdb : #5a6478;
+    out property <color> ok: dark ? #6be0b0 : #12794d;
+    out property <color> ok-dot: dark ? #53d7a3 : #18ac72;
+    out property <color> ok-bg: dark ? #143e34 : #ddf6e9;
+    out property <color> accent: dark ? #6392ff : #2f6bff;
+    out property <color> active-text: dark ? #94b6ff : #245ce5;
+    out property <color> selected: dark ? #1f304e : #f3f7ff;
+    out property <color> active-bg: dark ? #273d64 : #eaf1ff;
+    out property <color> hover: dark ? #373e50 : #f1f4fa;
+    out property <color> pressed: dark ? #414a60 : #e7edf9;
+    out property <color> hover-border: dark ? #73809e : #b5c3dd;
+    out property <color> track: dark ? #414858 : #e5e7eb;
+    out property <color> off: dark ? #a2abbe : #8791a2;
+    out property <color> scroll: dark ? #656e82 : #bbc4d4;
+    out property <color> key: dark ? #343a47 : #f5f6f9;
+    out property <color> key-line: dark ? #495061 : #dee2ea;
+    out property <color> key-edge: dark ? #596277 : #cdd3de;
+    out property <color> danger: dark ? #ff9099 : #c62538;
+    out property <color> close: #d92338;
+    out property <color> close-down: #b8172c;
+    out property <color> blue: #4f7bff;
+    out property <color> violet: #8b5cf6;
+    out property <image> brand: @image-url("icons/globe.svg");
+    out property <brush> primary: @linear-gradient(155deg, #3b82f6, #2563eb);
+    out property <brush> primary-hover: @linear-gradient(155deg, #5095ff, #346ff8);
+    out property <brush> primary-down: @linear-gradient(155deg, #2563eb, #1e51d4);
+}

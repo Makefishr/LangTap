@@ -1,6 +1,6 @@
 [package]
 name = "langtap"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -10,6 +10,12 @@ name = "LangTap"
 path = "src/main.rs"
 
 [dependencies]
+slint = { version = "=1.19.1", default-features = false, features = [
+ "std", "compat-1-18", "unstable-winit-030", "renderer-femtovg", "renderer-software",
+ "raw-window-handle-06",
+] }
+raw-window-handle = "0.6"
+window-vibrancy = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 winreg = "0.56"
@@ -27,6 +33,12 @@ windows-sys = { version = "0.61", features = [
 
 [build-dependencies]
 embed-resource = "3"
+image = { version = "0.25", default-features = false, features = ["ico"] }
+resvg = { version = "0.49", default-features = false }
+slint-build = "=1.19.1"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.release]
 lto = true

@@ -1,0 +1,25 @@
+import { Theme } from "Theme.slint";
+
+export component Keycap inherits Rectangle {
+    in property <string> label;
+    width: caption.preferred-width + 16px;
+    height: 22px;
+    background: Theme.key-edge;
+    border-radius: 4px;
+    Rectangle {
+        y: 0;
+        height: parent.height - 2px;
+        background: Theme.key;
+        border-width: 1px;
+        border-color: Theme.key-line;
+        border-radius: 4px;
+        caption := Text {
+            text: root.label;
+            font-family: Theme.mono;
+            font-size: 12px;
+            color: Theme.badge-text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}

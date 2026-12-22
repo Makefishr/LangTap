@@ -8,17 +8,23 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-        mpsc::{Sender, channel, sync_channel},
+        mpsc::{channel, sync_channel},
     },
     thread::{self, JoinHandle},
     time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_INVALID_HOOK_HANDLE, GetLastError, LPARAM, LRESULT, WPARAM},
-    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+    System::{
+        LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount,
+        Threading::GetCurrentThreadId,
+    },
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+const REFRESH_MS: u32 = 60_000;
+const SWITCH_IME: u32 = WM_APP + 1;
+const ENABLE_CAPS: u32 = WM_APP + 2;
 static BLOCK: AtomicBool = AtomicBool::new(true);
 static PINYIN: AtomicBool = AtomicBool::new(false);
 static LONG_PRESS_MS: AtomicU32 = AtomicU32::new(1000);
@@ -35,12 +41,26 @@ enum KeyResult {
     Switch,
     Uppercase,
 }
+
+#[derive(Default)]
+enum Caps {
+    #[default]
+    Idle,
+    Pending(u32), // Deadline fixed by the first physical key-down.
+    Fired(u32),   // Latest activity while waiting for the physical release.
+    On,           // Let the next press turn CapsLock off even before LED feedback.
+    Native,       // Pass through this entire press.
+}
+
+fn remaining_ms(deadline: u32, now: u32) -> u32 {
+    // Keyboard timestamps and the system tick count wrap every 2^32 ms.
+    (deadline.wrapping_sub(now) as i32).max(0) as u32
+}
+
 #[derive(Default)]
 struct Keys {
     mods: u16,
-    start: Option<u32>,
-    pass_caps: bool,
-    uppercase: bool,
+    caps: Caps,
 }
 const MODS: [u16; 9] = [
     VK_CONTROL,
@@ -54,6 +74,61 @@ const MODS: [u16; 9] = [
     VK_RMENU,
 ];
 impl Keys {
+    fn can_refresh(&self, now: u32) -> bool {
+        // GetAsyncKeyState need not reflect a blocked key-down. Skip the refresh
+        // during a hold, but recover at the next interval if key-up was lost.
+        match self.caps {
+            Caps::Pending(t) | Caps::Fired(t) => (now.wrapping_sub(t) as i32) >= REFRESH_MS as i32,
+            _ => true,
+        }
+    }
+
+    fn timeout(&mut self, now: u32) -> Option<KeyResult> {
+        if let Caps::Pending(deadline) = self.caps
+            && remaining_ms(deadline, now) == 0
+        {
+            self.caps = Caps::Fired(now);
+            return Some(KeyResult::Uppercase);
+        }
+        None
+    }
+
+    fn release_caps(&mut self) {
+        self.caps = match self.caps {
+            Caps::Fired(_) | Caps::On => Caps::On,
+            _ => Caps::Idle,
+        };
+    }
+
+    fn caps_event(&mut self, down: bool, time: u32, on: bool, threshold_ms: u32) -> KeyResult {
+        use KeyResult::*;
+        if down {
+            return match self.caps {
+                Caps::Pending(_) => Block,
+                Caps::Fired(_) => {
+                    self.caps = Caps::Fired(time);
+                    Block
+                }
+                Caps::Idle if !on => {
+                    self.caps = Caps::Pending(time.wrapping_add(threshold_ms));
+                    Block
+                }
+                _ => {
+                    self.caps = Caps::Native;
+                    Pass
+                }
+            };
+        }
+        let action = match self.caps {
+            // The key-up can beat a delayed timer message to the queue.
+            Caps::Pending(_) => self.timeout(time).unwrap_or(Switch),
+            Caps::Fired(_) => Block,
+            _ => Pass,
+        };
+        self.release_caps();
+        action
+    }
+
     fn resync(&mut self, down: impl Fn(u16) -> bool) {
         self.mods = 0;
         for (i, key) in MODS.iter().enumerate() {
@@ -63,8 +138,7 @@ impl Keys {
         }
         // A release can be lost between removing the old hook and installing this one.
         if !down(VK_CAPITAL) {
-            self.start = None;
-            self.pass_caps = false;
+            self.release_caps();
         }
     }
 
@@ -81,27 +155,7 @@ impl Keys {
     ) -> KeyResult {
         use KeyResult::*;
         if key == VK_CAPITAL {
-            if down {
-                if self.pass_caps {
-                    return Pass;
-                }
-                if self.start.is_none() && (self.uppercase || caps_on) {
-                    self.uppercase = false;
-                    self.pass_caps = true;
-                    return Pass;
-                }
-                self.start.get_or_insert(time);
-                return Block;
-            }
-            self.pass_caps = false;
-            return match self.start.take() {
-                None => Pass,
-                Some(t) if time.wrapping_sub(t) >= threshold_ms => {
-                    self.uppercase = true;
-                    Uppercase
-                }
-                Some(_) => Switch,
-            };
+            return self.caps_event(down, time, caps_on, threshold_ms);
         }
         if let Some(i) = MODS.iter().position(|&k| k == key) {
             if down {
@@ -119,9 +173,68 @@ impl Keys {
     }
 }
 
+struct Timer(usize);
+impl Timer {
+    fn new(ms: u32) -> io::Result<Self> {
+        let id = unsafe { SetTimer(null_mut(), 0, ms, None) };
+        if id == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(id))
+    }
+}
+impl Drop for Timer {
+    fn drop(&mut self) {
+        unsafe {
+            KillTimer(null_mut(), self.0);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Keyboard {
+    keys: Keys,
+    hold_timer: Option<Timer>,
+}
+impl Keyboard {
+    fn input(&mut self, key: u16, down: bool, time: u32, on: bool, threshold_ms: u32) -> KeyResult {
+        let win = key == VK_SPACE && (held(VK_LWIN) || held(VK_RWIN));
+        let block = key == VK_SPACE && BLOCK.load(Relaxed) && !held(VK_SHIFT) && !held(VK_MENU);
+        let action = self
+            .keys
+            .event(key, down, time, on, win, block, threshold_ms);
+        if key == VK_CAPITAL {
+            self.sync_timer();
+        }
+        action
+    }
+
+    fn sync_timer(&mut self) {
+        let Caps::Pending(deadline) = self.keys.caps else {
+            self.hold_timer = None;
+            return;
+        };
+        if self.hold_timer.is_none() {
+            // A failed SetTimer still leaves the timestamp-based key-up fallback.
+            self.hold_timer = Timer::new(remaining_ms(deadline, unsafe { GetTickCount() })).ok();
+        }
+    }
+
+    fn timer(&mut self, id: usize) -> Option<KeyResult> {
+        if self.hold_timer.as_ref()?.0 != id {
+            return None;
+        }
+        // KillTimer cannot retract queued messages. Recheck the current deadline
+        // in case Windows reused the ID or the timer woke up a tick early.
+        self.hold_timer = None;
+        let action = self.keys.timeout(unsafe { GetTickCount() });
+        self.sync_timer();
+        action
+    }
+}
+
 thread_local! {
-    static KEYS:RefCell<Keys>=RefCell::default();
-    static WORK:RefCell<Option<Sender<KeyResult>>>=const{RefCell::new(None)};
+    static KEYBOARD: RefCell<Keyboard> = RefCell::default();
 }
 fn held(key: u16) -> bool {
     unsafe { GetAsyncKeyState(key as i32) < 0 }
@@ -139,32 +252,27 @@ unsafe extern "system" fn callback(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             && (key == VK_CAPITAL || key == VK_SPACE || MODS.contains(&key))
         {
             let down = matches!(w as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            let win = key == VK_SPACE && (held(VK_LWIN) || held(VK_RWIN));
-            let block = key == VK_SPACE && BLOCK.load(Relaxed) && !held(VK_SHIFT) && !held(VK_MENU);
-            let action = KEYS.with_borrow_mut(|k| {
-                k.event(
+            let action = KEYBOARD.with_borrow_mut(|k| {
+                k.input(
                     key,
                     down,
                     e.time,
                     key == VK_CAPITAL && caps_on(),
-                    win,
-                    block,
                     LONG_PRESS_MS.load(Relaxed),
                 )
             });
-            match action {
+            // Keep SendInput outside the hook callback, including the key-up fallback.
+            let message = match action {
+                KeyResult::Pass => None,
                 KeyResult::Block => return 1,
-                KeyResult::Switch | KeyResult::Uppercase => {
-                    WORK.with_borrow(|tx| {
-                        if let Some(tx) = tx {
-                            let _ = tx.send(action);
-                        }
-                    });
-                    if action == KeyResult::Switch {
-                        return 1;
-                    }
+                KeyResult::Switch => Some(SWITCH_IME),
+                KeyResult::Uppercase => Some(ENABLE_CAPS),
+            };
+            if let Some(message) = message {
+                unsafe {
+                    PostThreadMessageW(GetCurrentThreadId(), message, 0, 0);
                 }
-                KeyResult::Pass => {}
+                return 1;
             }
         }
     }
@@ -172,10 +280,7 @@ unsafe extern "system" fn callback(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 fn set_caps(on: bool) {
-    // Refresh the worker's input queue before reading the toggle bit.
     unsafe {
-        let mut msg = MSG::default();
-        PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
         if caps_on() == on {
             return;
         }
@@ -194,19 +299,16 @@ fn set_caps(on: bool) {
         }
     }
 }
-fn dispatch(action: KeyResult) {
-    if action == KeyResult::Switch {
-        let method = if PINYIN.load(Relaxed) {
-            Method::MicrosoftPinyinMode
-        } else {
-            Method::KeyboardLayouts
-        };
-        match ime::toggle(method) {
-            Ok(()) => log(format!("IME {method:?} OK")),
-            Err(e) => log(e),
-        }
+fn switch_ime() {
+    let method = if PINYIN.load(Relaxed) {
+        Method::MicrosoftPinyinMode
+    } else {
+        Method::KeyboardLayouts
+    };
+    match ime::toggle(method) {
+        Ok(()) => log(format!("IME {method:?} OK")),
+        Err(e) => log(e),
     }
-    set_caps(action == KeyResult::Uppercase);
 }
 
 #[derive(Default)]
@@ -224,7 +326,10 @@ impl Installed {
             if self.0.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            KEYS.with_borrow_mut(|k| k.resync(held));
+            KEYBOARD.with_borrow_mut(|k| {
+                k.keys.resync(held);
+                k.sync_timer();
+            });
             Ok(())
         }
     }
@@ -246,10 +351,10 @@ pub struct Hook {
 impl Hook {
     pub fn start() -> io::Result<Self> {
         let (ready, rx) = sync_channel(1);
-        let (tx, actions) = channel();
+        let (tx, switches) = channel();
         let worker = thread::Builder::new().name("IME".into()).spawn(move || {
-            for action in actions {
-                dispatch(action)
+            for () in switches {
+                switch_ime()
             }
         })?;
         let handle = thread::Builder::new()
@@ -258,31 +363,51 @@ impl Hook {
                 let mut msg = MSG::default();
                 PeekMessageW(&mut msg, null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
                 let mut hook = Installed::default();
-                let timer = SetTimer(null_mut(), 0, 60_000, None);
-                if timer == 0 {
-                    let _ = ready.send(Err(io::Error::last_os_error()));
-                    return;
-                }
+                let refresh = match Timer::new(REFRESH_MS) {
+                    Ok(timer) => timer,
+                    Err(e) => {
+                        let _ = ready.send(Err(e));
+                        return;
+                    }
+                };
                 if let Err(e) = hook.refresh() {
                     let _ = ready.send(Err(e));
                     return;
                 }
-                WORK.set(Some(tx));
                 if ready.send(Ok(GetCurrentThreadId())).is_ok() {
                     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                        if msg.message == WM_TIMER && msg.wParam == timer {
-                            if let Err(e) = hook.refresh() {
-                                log(format!("Hook refresh: {e}"))
+                        // Only the hook thread changes CapsLock. A slow IME switch
+                        // must neither delay a long press nor turn its light back off.
+                        match msg.message {
+                            WM_TIMER if msg.wParam == refresh.0 => {
+                                if KEYBOARD.with_borrow(|k| k.keys.can_refresh(GetTickCount()))
+                                    && let Err(e) = hook.refresh()
+                                {
+                                    log(format!("Hook refresh: {e}"))
+                                }
                             }
-                        } else {
-                            TranslateMessage(&msg);
-                            DispatchMessageW(&msg);
+                            WM_TIMER => {
+                                if KEYBOARD.with_borrow_mut(|k| k.timer(msg.wParam))
+                                    == Some(KeyResult::Uppercase)
+                                {
+                                    set_caps(true);
+                                }
+                            }
+                            ENABLE_CAPS => set_caps(true),
+                            SWITCH_IME => {
+                                set_caps(false);
+                                let _ = tx.send(());
+                            }
+                            _ => {
+                                TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
+                            }
                         }
                     }
                 }
-                KillTimer(null_mut(), timer);
                 drop(hook);
-                WORK.set(None);
+                KEYBOARD.set(Keyboard::default());
+                drop(tx);
                 let _ = worker.join();
             })?;
         let tid = rx
@@ -308,14 +433,104 @@ impl Drop for Hook {
 mod tests {
     use super::*;
     use KeyResult::*;
+
+    #[test]
+    fn windows_timer_fires_without_repeat_or_release() {
+        // Use a private message queue. No keyboard hook, real keystrokes or IME calls.
+        let mut kb = Keyboard::default();
+        let mut msg = MSG::default();
+        let guard = Timer::new(2000).unwrap();
+        unsafe {
+            let start = GetTickCount();
+            assert_eq!(kb.input(VK_CAPITAL, true, start, false, 200), Block);
+            let action = loop {
+                assert!(GetMessageW(&mut msg, null_mut(), WM_TIMER, WM_TIMER) > 0);
+                if msg.wParam == guard.0 {
+                    break None;
+                }
+                if let Some(action) = kb.timer(msg.wParam) {
+                    break Some(action);
+                }
+            };
+            assert_eq!(action, Some(Uppercase));
+            assert!(GetTickCount().wrapping_sub(start) >= 200);
+            assert_eq!(
+                kb.input(VK_CAPITAL, false, GetTickCount(), true, 200),
+                Block
+            );
+        }
+    }
+
+    #[test]
+    fn held_caps_lights_once_before_release() {
+        let mut k = Keys::default();
+        assert_eq!(k.caps_event(true, 100, false, 1000), Block);
+        assert_eq!(k.timeout(1099), None);
+        assert_eq!(k.timeout(1100), Some(Uppercase));
+        assert_eq!(k.caps_event(true, 1200, false, 1000), Block);
+        assert_eq!(k.caps_event(true, 1300, true, 1000), Block);
+        assert_eq!(k.timeout(2100), None);
+        assert_eq!(k.caps_event(false, 2200, true, 1000), Block);
+        assert_eq!(k.caps_event(true, 2300, true, 1000), Pass);
+        assert_eq!(k.caps_event(false, 2400, false, 1000), Pass);
+        assert_eq!(k.caps_event(true, 2500, false, 1000), Block);
+        assert_eq!(k.caps_event(false, 2600, false, 1000), Switch);
+    }
+
+    #[test]
+    fn old_timeouts_cannot_light_a_later_press() {
+        let mut k = Keys::default();
+        assert_eq!(k.caps_event(true, 0, false, 200), Block);
+        assert_eq!(k.caps_event(false, 199, false, 200), Switch);
+        assert_eq!(k.timeout(200), None);
+        assert_eq!(k.caps_event(true, 201, false, 500), Block);
+        assert_eq!(k.timeout(202), None);
+        assert_eq!(k.caps_event(false, 701, false, 500), Uppercase);
+        assert_eq!(k.timeout(702), None);
+    }
+
+    #[test]
+    fn held_press_uses_the_slider_value_at_key_down() {
+        for threshold in (200..=2000).step_by(100) {
+            let mut k = Keys::default();
+            let start = u32::MAX - 123;
+            let deadline = start.wrapping_add(threshold);
+            assert_eq!(k.caps_event(true, start, false, threshold), Block);
+            // Neither auto-repeat nor changing the setting mid-press resets the timer.
+            assert_eq!(k.caps_event(true, start + 100, false, 1000), Block);
+            assert_eq!(k.timeout(deadline - 1), None);
+            assert_eq!(k.timeout(deadline), Some(Uppercase));
+            assert_eq!(k.caps_event(false, deadline, false, 1000), Block);
+        }
+    }
+
+    #[test]
+    fn refresh_does_not_interrupt_a_swallowed_press() {
+        let mut k = Keys::default();
+        let start = u32::MAX - 300;
+        assert!(k.can_refresh(start));
+        assert_eq!(k.caps_event(true, start, false, 1000), Block);
+        assert!(!k.can_refresh(start + 1));
+        let deadline = start.wrapping_add(1000);
+        assert_eq!(k.timeout(deadline), Some(Uppercase));
+        assert!(!k.can_refresh(deadline + 10));
+        // A lost release must not disable the watchdog indefinitely. Repeats
+        // still count as evidence of a real hold, even across refresh periods.
+        assert!(k.can_refresh(deadline + REFRESH_MS));
+        let next = deadline + REFRESH_MS;
+        assert_eq!(k.caps_event(true, next - 1, true, 1000), Block);
+        assert!(!k.can_refresh(next));
+        assert_eq!(k.caps_event(false, next + 20, true, 1000), Block);
+        assert!(k.can_refresh(next + 21));
+    }
+
     #[test]
     fn release_lost_during_refresh_does_not_extend_next_press() {
         for caps_on in [false, true] {
             let mut k = Keys::default();
             k.event(VK_CAPITAL, true, 10, caps_on, false, false, 1000);
             k.resync(|_| false);
-            assert_eq!(k.start, None);
-            assert!(!k.pass_caps);
+            assert_eq!(k.timeout(1010), None);
             assert_eq!(
                 k.event(VK_CAPITAL, true, 2100, false, false, false, 1000),
                 Block
@@ -341,7 +556,10 @@ mod tests {
             Uppercase
         );
         k.resync(|_| false);
-        assert!(k.uppercase);
+        assert_eq!(
+            k.event(VK_CAPITAL, true, 1200, false, false, false, 1000),
+            Pass
+        );
     }
     #[test]
     fn press_boundary_repeat_and_wrap() {

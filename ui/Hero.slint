@@ -1,0 +1,47 @@
+import { Theme } from "Theme.slint";
+
+export component Brand inherits Rectangle {
+    border-radius: self.width * 0.25;
+    Image {
+        width: 100%; height: 100%;
+        source: Theme.brand;
+    }
+}
+
+export component Hero inherits Rectangle {
+    in property <string> version;
+    in property <bool> admin;
+    height: 100px;
+    Brand {
+        x: 0; y: 15px; width: 64px; height: 64px;
+        // Slint multiplies the shadow opacity by the rectangle's own alpha.
+        background: Theme.brand-shadow.with-alpha(100%);
+        drop-shadow-offset-y: 5px; drop-shadow-blur: 12px; drop-shadow-color: Theme.brand-shadow;
+    }
+    name := Text {
+        x: 80px; y: 12px; height: 38px; width: self.preferred-width;
+        text: "LangTap"; font-family: Theme.latin; font-size: 28px; font-weight: 700; color: Theme.text;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        x: name.x + name.width + 10px; y: 23px;
+        width: version-text.preferred-width + 18px; height: 22px; border-radius: 11px;
+        background: Theme.badge;
+        version-text := Text { text: "v" + root.version; color: Theme.badge-text; font-family: Theme.latin; font-weight: 600; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    Text {
+        x: 81px; y: 54px; height: 22px; width: 310px;
+        text: "短按切换中英文，长按开启大写锁定"; color: Theme.muted; font-size: 13px; vertical-alignment: center;
+    }
+    Rectangle {
+        x: parent.width - self.width; y: 33px;
+        width: mode.preferred-width + 37px; height: 28px; border-radius: 14px;
+        background: root.admin ? Theme.ok-bg : Theme.badge;
+        Rectangle { x: 12px; width: 7px; height: 7px; border-radius: 4px; background: root.admin ? Theme.ok-dot : Theme.off; }
+        mode := Text {
+            x: 25px; text: root.admin ? "管理员模式" : "普通模式";
+            color: root.admin ? Theme.ok : Theme.badge-text; font-size: 12px; font-weight: 500; vertical-alignment: center;
+        }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.frame; }
+}
