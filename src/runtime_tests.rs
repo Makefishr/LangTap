@@ -319,3 +319,87 @@ fn rollback_save_failure_still_resumes_standard_mode() {
     assert!(rt.disk.run_as_administrator);
     assert_eq!(resumed, preferences(true, false));
 }
+
+#[test]
+fn cli_parsing_accepts_case_insensitive_public_flags() {
+    assert_eq!(
+        parse_cli(&[]).unwrap(),
+        CliCommand::Desktop {
+            login: false,
+            task: false,
+            ready: None,
+        }
+    );
+    assert_eq!(
+        parse_cli(&["--autostart"]).unwrap(),
+        CliCommand::Desktop {
+            login: true,
+            task: false,
+            ready: None,
+        }
+    );
+    assert_eq!(
+        parse_cli(&["--autostart-task"]).unwrap(),
+        CliCommand::Desktop {
+            login: true,
+            task: true,
+            ready: None,
+        }
+    );
+    assert_eq!(
+        parse_cli(&["--elevated-restart", "evt"]).unwrap(),
+        CliCommand::Desktop {
+            login: false,
+            task: false,
+            ready: Some("evt"),
+        }
+    );
+    for arg in ["--install", "--INSTALL", "--Install"] {
+        assert_eq!(
+            parse_cli(&[arg]).unwrap(),
+            CliCommand::Manage {
+                enabled: true,
+                child: false,
+            }
+        );
+        assert_eq!(
+            parse_cli(&[arg, "--elevated-cli-child"]).unwrap(),
+            CliCommand::Manage {
+                enabled: true,
+                child: true,
+            }
+        );
+    }
+    for arg in ["--uninstall", "--UNINSTALL"] {
+        assert_eq!(
+            parse_cli(&[arg]).unwrap(),
+            CliCommand::Manage {
+                enabled: false,
+                child: false,
+            }
+        );
+    }
+    for arg in ["-h", "-H", "--help", "--HELP"] {
+        assert_eq!(parse_cli(&[arg]).unwrap(), CliCommand::Help);
+    }
+    assert!(parse_cli(&["--unknown"]).is_err());
+    assert!(parse_cli(&["--install", "--extra"]).is_err());
+}
+
+#[test]
+fn version_metadata_matches_cargo_package_version() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let version = env!("CARGO_PKG_VERSION");
+    let numeric = version.split('-').next().unwrap();
+    let comma = format!("{},0", numeric.replace('.', ","));
+    let dotted = format!("{numeric}.0");
+
+    let rc = std::fs::read_to_string(root.join("res/app.rc")).unwrap();
+    assert!(rc.contains(&format!("FILEVERSION {comma}")));
+    assert!(rc.contains(&format!("PRODUCTVERSION {comma}")));
+    assert!(rc.contains(&format!(r#"VALUE "FileVersion", "{version}""#)));
+    assert!(rc.contains(&format!(r#"VALUE "ProductVersion", "{version}""#)));
+
+    let manifest = std::fs::read_to_string(root.join("res/app.manifest")).unwrap();
+    assert!(manifest.contains(&format!(r#"version="{dotted}""#)));
+}

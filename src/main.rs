@@ -234,17 +234,78 @@ fn desktop(login: bool, task: bool, mut ready: Option<&str>) -> io::Result<()> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliCommand<'a> {
+    Desktop {
+        login: bool,
+        task: bool,
+        ready: Option<&'a str>,
+    },
+    Manage {
+        enabled: bool,
+        child: bool,
+    },
+    Help,
+}
+
+fn parse_cli<'a>(args: &[&'a str]) -> io::Result<CliCommand<'a>> {
+    match args {
+        [] => Ok(CliCommand::Desktop {
+            login: false,
+            task: false,
+            ready: None,
+        }),
+        ["--autostart"] => Ok(CliCommand::Desktop {
+            login: true,
+            task: false,
+            ready: None,
+        }),
+        ["--autostart-task"] => Ok(CliCommand::Desktop {
+            login: true,
+            task: true,
+            ready: None,
+        }),
+        ["--elevated-restart", name] => Ok(CliCommand::Desktop {
+            login: false,
+            task: false,
+            ready: Some(name),
+        }),
+        [cmd] if cmd.eq_ignore_ascii_case("--install") => Ok(CliCommand::Manage {
+            enabled: true,
+            child: false,
+        }),
+        [cmd, "--elevated-cli-child"] if cmd.eq_ignore_ascii_case("--install") => {
+            Ok(CliCommand::Manage {
+                enabled: true,
+                child: true,
+            })
+        }
+        [cmd] if cmd.eq_ignore_ascii_case("--uninstall") => Ok(CliCommand::Manage {
+            enabled: false,
+            child: false,
+        }),
+        [cmd, "--elevated-cli-child"] if cmd.eq_ignore_ascii_case("--uninstall") => {
+            Ok(CliCommand::Manage {
+                enabled: false,
+                child: true,
+            })
+        }
+        [cmd] if cmd.eq_ignore_ascii_case("-h") || cmd.eq_ignore_ascii_case("--help") => {
+            Ok(CliCommand::Help)
+        }
+        _ => Err(io::Error::other(
+            "用法：LangTap.exe [--install | --uninstall | --help]",
+        )),
+    }
+}
+
 fn run(args: &[&str]) -> io::Result<()> {
     let _apt = Apartment::init()?;
-    match args {
-        [] => desktop(false, false, None),
-        ["--autostart"] => desktop(true, false, None),
-        ["--autostart-task"] => desktop(true, true, None),
-        ["--elevated-restart", name] => desktop(false, false, Some(name)),
-        ["--install" | "--uninstall"] | ["--install" | "--uninstall", "--elevated-cli-child"] => {
-            let enabled = args[0] == "--install";
-            manage(enabled, args.len() == 2)?;
-            if args.len() == 1 {
+    match parse_cli(args)? {
+        CliCommand::Desktop { login, task, ready } => desktop(login, task, ready),
+        CliCommand::Manage { enabled, child } => {
+            manage(enabled, child)?;
+            if !child {
                 println!(
                     "{}",
                     if enabled {
@@ -256,16 +317,13 @@ fn run(args: &[&str]) -> io::Result<()> {
             }
             Ok(())
         }
-        ["-h" | "--help"] => {
+        CliCommand::Help => {
             println!(
                 "LangTap {}\n  --install    添加当前用户登录自启\n  --uninstall  移除登录自启\n  --help       显示帮助",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
         }
-        _ => Err(io::Error::other(
-            "用法：LangTap.exe [--install | --uninstall | --help]",
-        )),
     }
 }
 
@@ -287,7 +345,14 @@ fn main() -> ExitCode {
             log(format!("启动失败：{e}"));
             if !silent {
                 eprintln!("{e}");
-                if args.is_empty() || matches!(args.as_slice(), ["--install" | "--uninstall"]) {
+                let show_dialog = args.is_empty()
+                    || matches!(
+                        args.as_slice(),
+                        [cmd]
+                            if cmd.eq_ignore_ascii_case("--install")
+                                || cmd.eq_ignore_ascii_case("--uninstall")
+                    );
+                if show_dialog {
                     ui::error(&e.to_string())
                 }
             }

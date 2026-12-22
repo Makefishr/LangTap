@@ -45,9 +45,9 @@ BEGIN
  LTEXT "在英文键盘和微软拼音之间切换。", -1, 36, 71, 255, 11
  AUTORADIOBUTTON "仅切换微软拼音的中 / 英文模式", 111, 23, 86, 262, 12
  LTEXT "请先切到微软拼音，部分应用可能不支持此方式。", -1, 36, 100, 255, 11
-LTEXT "长按触发", -1, 23, 120, 60, 12
-CONTROL "", 117, "msctls_trackbar32", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP | WS_GROUP, 85, 115, 150, 22
-RTEXT "", 118, 240, 120, 50, 12
+ LTEXT "长按触发", -1, 23, 120, 60, 12
+ CONTROL "", 117, "msctls_trackbar32", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP | WS_GROUP, 85, 115, 150, 22
+ RTEXT "", 118, 240, 120, 50, 12
  GROUPBOX "快捷键", 211, 12, 149, 290, 54, WS_GROUP
  AUTOCHECKBOX "关闭系统语言切换快捷键（Ctrl+Shift 和 Alt+Shift）", 112, 23, 164, 269, 13, WS_TABSTOP
  AUTOCHECKBOX "拦截 Ctrl+Space（Win+Space 始终拦截）", 113, 23, 182, 269, 13, WS_TABSTOP
