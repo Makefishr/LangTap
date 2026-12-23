@@ -11,7 +11,7 @@ use std::{
         mpsc::{channel, sync_channel},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_INVALID_HOOK_HANDLE, GetLastError, LPARAM, LRESULT, WPARAM},
@@ -25,13 +25,23 @@ use windows_sys::Win32::{
 const REFRESH_MS: u32 = 60_000;
 const SWITCH_IME: u32 = WM_APP + 1;
 const ENABLE_CAPS: u32 = WM_APP + 2;
-static BLOCK: AtomicBool = AtomicBool::new(true);
-static PINYIN: AtomicBool = AtomicBool::new(false);
+static BLOCK_WIN: AtomicBool = AtomicBool::new(true);
+static BLOCK_CTRL: AtomicBool = AtomicBool::new(true);
+static ACTIVE_PROFILE: std::sync::RwLock<Option<ime::Binding>> = std::sync::RwLock::new(None);
 static LONG_PRESS_MS: AtomicU32 = AtomicU32::new(1000);
-pub fn configure(s: Settings) {
-    BLOCK.store(s.block_ctrl_space, Relaxed);
-    PINYIN.store(s.switching_method == Method::MicrosoftPinyinMode, Relaxed);
-    LONG_PRESS_MS.store(s.long_press_ms, Relaxed);
+pub fn configure(s: &Settings) {
+    let list = ime::catalog::list_installed_imes().unwrap_or_default();
+    configure_with(s, &list);
+}
+
+pub fn configure_with(s: &Settings, list: &[ime::catalog::ImeProfile]) {
+    let profile = ime::Binding::from_settings(s, list);
+    let options = &profile.options;
+    let available = profile.check().is_ok();
+    BLOCK_CTRL.store(available && options.block_ctrl_space, Relaxed);
+    BLOCK_WIN.store(available && options.block_win_space, Relaxed);
+    LONG_PRESS_MS.store(options.long_press_ms, Relaxed);
+    *ACTIVE_PROFILE.write().unwrap_or_else(|e| e.into_inner()) = Some(profile);
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -199,10 +209,15 @@ struct Keyboard {
 impl Keyboard {
     fn input(&mut self, key: u16, down: bool, time: u32, on: bool, threshold_ms: u32) -> KeyResult {
         let win = key == VK_SPACE && (held(VK_LWIN) || held(VK_RWIN));
-        let block = key == VK_SPACE && BLOCK.load(Relaxed) && !held(VK_SHIFT) && !held(VK_MENU);
+        let block_ctrl = key == VK_SPACE
+            && !win
+            && BLOCK_CTRL.load(Relaxed)
+            && !held(VK_SHIFT)
+            && !held(VK_MENU);
+        let block_win = win && BLOCK_WIN.load(Relaxed);
         let action = self
             .keys
-            .event(key, down, time, on, win, block, threshold_ms);
+            .event(key, down, time, on, block_win, block_ctrl, threshold_ms);
         if key == VK_CAPITAL {
             self.sync_timer();
         }
@@ -248,7 +263,8 @@ unsafe extern "system" fn callback(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if !cfg!(test) && code == HC_ACTION as i32 && l != 0 {
         let e = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
         let key = e.vkCode as u16;
-        if e.flags & LLKHF_INJECTED == 0
+        if e.dwExtraInfo != ime::keys::MARK
+            && e.flags & LLKHF_INJECTED == 0
             && (key == VK_CAPITAL || key == VK_SPACE || MODS.contains(&key))
         {
             let down = matches!(w as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
@@ -299,15 +315,92 @@ fn set_caps(on: bool) {
         }
     }
 }
-fn switch_ime() {
-    let method = if PINYIN.load(Relaxed) {
-        Method::MicrosoftPinyinMode
-    } else {
-        Method::KeyboardLayouts
-    };
-    match ime::toggle(method) {
-        Ok(()) => log(format!("IME {method:?} OK")),
-        Err(e) => log(e),
+const PROCESS_IME: u32 = WM_APP + 3;
+type Pending = (Method, Result<ime::Request, &'static str>);
+
+struct ImeWorker {
+    tx: std::sync::mpsc::Sender<Pending>,
+    tid: u32,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ImeWorker {
+    fn start() -> io::Result<Self> {
+        let (tx, rx) = channel::<Pending>();
+        let (ready, id) = sync_channel(1);
+        let worker = thread::Builder::new().name("IME".into()).spawn(move || {
+            let _apartment = crate::startup::Apartment::init().ok();
+            let mut msg = MSG::default();
+            unsafe {
+                PeekMessageW(&mut msg, null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
+            }
+            if ready.send(unsafe { GetCurrentThreadId() }).is_err() {
+                return;
+            }
+            let mut notice: Option<(&'static str, Instant)> = None;
+            while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
+                if msg.message != PROCESS_IME || !msg.hwnd.is_null() {
+                    unsafe {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    continue;
+                }
+                let Ok((method, request)) = rx.try_recv() else {
+                    continue;
+                };
+                match request.and_then(ime::Request::apply) {
+                    Ok(Some(name)) => log(format!("IME {method:?} OK ({name})")),
+                    Ok(None) => log(format!("IME {method:?} OK")),
+                    Err(e) => {
+                        log(e);
+                        if ime::should_notify(e)
+                            && notice.is_none_or(|(last, at)| {
+                                last != e || at.elapsed() >= Duration::from_secs(10)
+                            })
+                        {
+                            notice = Some((e, Instant::now()));
+                            let _ = slint::invoke_from_event_loop(move || crate::ui::notify(e));
+                        }
+                    }
+                }
+            }
+        })?;
+        let tid = id
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            tx,
+            tid,
+            thread: Some(worker),
+        })
+    }
+    fn request(&self) {
+        let binding = ACTIVE_PROFILE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default();
+        let method = binding.options.switching_method;
+        if self
+            .tx
+            .send((method, ime::Request::capture(binding)))
+            .is_ok()
+        {
+            unsafe {
+                PostThreadMessageW(self.tid, PROCESS_IME, 0, 0);
+            }
+        }
+    }
+}
+
+impl Drop for ImeWorker {
+    fn drop(&mut self) {
+        if unsafe { PostThreadMessageW(self.tid, WM_QUIT, 0, 0) } != 0
+            && let Some(h) = self.thread.take()
+        {
+            let _ = h.join();
+        }
     }
 }
 
@@ -351,12 +444,7 @@ pub struct Hook {
 impl Hook {
     pub fn start() -> io::Result<Self> {
         let (ready, rx) = sync_channel(1);
-        let (tx, switches) = channel();
-        let worker = thread::Builder::new().name("IME".into()).spawn(move || {
-            for () in switches {
-                switch_ime()
-            }
-        })?;
+        let worker = ImeWorker::start()?;
         let handle = thread::Builder::new()
             .name("Hook".into())
             .spawn(move || unsafe {
@@ -396,7 +484,7 @@ impl Hook {
                             ENABLE_CAPS => set_caps(true),
                             SWITCH_IME => {
                                 set_caps(false);
-                                let _ = tx.send(());
+                                worker.request();
                             }
                             _ => {
                                 TranslateMessage(&msg);
@@ -407,8 +495,7 @@ impl Hook {
                 }
                 drop(hook);
                 KEYBOARD.set(Keyboard::default());
-                drop(tx);
-                let _ = worker.join();
+                drop(worker);
             })?;
         let tid = rx
             .recv_timeout(Duration::from_secs(2))

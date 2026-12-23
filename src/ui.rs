@@ -17,6 +17,7 @@ use windows_sys::{
 const TRAY: u32 = WM_APP + 7;
 const OPEN: i32 = 120;
 const EXIT: i32 = 121;
+const PROFILE_BASE: usize = 1000;
 const TITLE: &str = "LangTap";
 thread_local! {
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
@@ -98,6 +99,30 @@ fn menu(h: HWND) {
             return;
         }
         AppendMenuW(m, MF_STRING, OPEN as usize, w!("设置…"));
+        let (profiles, selected) = settings_window::tray_profiles();
+        let submenu = CreatePopupMenu();
+        if !submenu.is_null() {
+            for (i, p) in profiles.iter().enumerate() {
+                let checked = if Some(&p.id) == selected.as_ref() {
+                    MF_CHECKED
+                } else {
+                    0
+                };
+                let name = wide(&format!("{}  {}", p.group().1, p.name.replace('&', "&&")));
+                AppendMenuW(
+                    submenu,
+                    MF_STRING | checked,
+                    PROFILE_BASE + i,
+                    name.as_ptr(),
+                );
+            }
+            if profiles.is_empty() {
+                AppendMenuW(submenu, MF_GRAYED, 0, w!("暂无可用输入法"));
+            }
+            if AppendMenuW(m, MF_POPUP, submenu as usize, w!("输入法配置")) == 0 {
+                DestroyMenu(submenu);
+            }
+        }
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         AppendMenuW(m, MF_STRING, EXIT as usize, w!("退出"));
         let mut pt = POINT::default();
@@ -114,7 +139,17 @@ fn menu(h: HWND) {
         );
         DestroyMenu(m);
         PostMessageW(h, WM_NULL, 0, 0);
-        if choice != 0 {
+        if let Some(item) = (choice as usize)
+            .checked_sub(PROFILE_BASE)
+            .and_then(|i| profiles.get(i))
+        {
+            let id = item.id.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Err(e) = settings_window::select_from_tray(&id) {
+                    warning(format!("无法切换输入法配置。\n{e}"));
+                }
+            });
+        } else if choice != 0 {
             PostMessageW(h, WM_COMMAND, choice as usize, 0);
         }
     }

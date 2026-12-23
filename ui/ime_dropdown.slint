@@ -1,0 +1,188 @@
+import { Theme } from "Theme.slint";
+import { Hit, Ring } from "Hit.slint";
+
+export struct ImeChoice {
+    id: string,
+    title: string,
+    tag: string,
+    group: string,
+    origin: string,
+    offset: int,
+    missing: bool,
+}
+
+component Tag inherits Rectangle {
+    in property <string> text;
+    width: text == "" ? 0px : max(24px, label.preferred-width + 10px);
+    height: 22px; border-radius: 6px;
+    background: text == "中" || text == "繁" ? Theme.active-bg
+        : text == "日" ? Theme.japanese-bg : text == "韩" ? Theme.korean-bg : Theme.badge;
+    label := Text {
+        text: root.text; font-size: 12px; font-weight: 600;
+        vertical-alignment: center; horizontal-alignment: center;
+        color: root.text == "中" || root.text == "繁" ? Theme.active-text
+            : root.text == "日" ? Theme.japanese-text : root.text == "韩" ? Theme.korean-text : Theme.badge-text;
+    }
+}
+
+export component ImeDropdown inherits Rectangle {
+    in property <[ImeChoice]> choices;
+    in property <int> selected: -1;
+    in property <string> placeholder: "选择输入法";
+    in property <bool> enabled: true;
+    in property <bool> compact: false;
+    in property <bool> can-refresh: false;
+    in property <bool> refreshing: false;
+    in property <bool> missing: false;
+    in property <length> menu-width: 260px;
+    in property <length> height-limit: 420px;
+    callback choose(string, int);
+    callback refresh();
+    private property <int> cursor: -1;
+    private property <bool> expanded;
+    private property <bool> reveal;
+    private property <bool> tooltip-visible;
+    private property <bool> has-item: selected >= 0 && selected < choices.length;
+    private property <string> label: missing ? "已卸载" : has-item ? choices[selected].title : placeholder;
+    private property <length> total: choices.length > 0 ? (choices[choices.length - 1].offset + 38) * 1px : 0px;
+    private property <length> scroll-position;
+    private property <length> visible-height: min(total, height-limit - (can-refresh ? 56px : 12px));
+    height: compact ? 30px : 36px;
+    border-radius: compact ? 8px : self.height / 2;
+    background: hit.down ? Theme.pressed : hit.hovered ? Theme.hover : Theme.surface;
+    border-width: 1px;
+    border-color: missing ? Theme.danger : expanded || hit.focused ? Theme.accent : hit.hovered ? Theme.hover-border : Theme.frame;
+    drop-shadow-color: Theme.shadow; drop-shadow-blur: 3px; drop-shadow-offset-y: 1px;
+    forward-focus: hit;
+
+    function reveal-current() {
+        if (cursor >= 0 && cursor < choices.length) {
+            let top = choices[cursor].offset * 1px;
+            if (top < -scroll-position) { scroll-position = -top; }
+            if (top + 38px > visible-height - scroll-position) {
+                scroll-position = visible-height - top - 38px;
+            }
+        }
+    }
+    function open() {
+        if (!enabled || choices.length == 0) { return; }
+        if (tooltip-visible) { tooltip.close(); tooltip-visible = false; }
+        cursor = selected < 0 ? 0 : selected;
+        scroll-position = 0px;
+        reveal-current();
+        reveal = false;
+        popup.show();
+        expanded = true;
+    }
+    function select-row(i: int) {
+        if (i >= 0 && i < choices.length) {
+            let value = choices[i].id;
+            popup.close();
+            expanded = false;
+            hit.focus();
+            choose(value, i);
+        }
+    }
+
+    mark := Tag { x: 10px; text: root.has-item && !root.missing ? root.choices[root.selected].tag : ""; }
+    title := Text {
+        x: mark.width > 0px ? mark.x + mark.width + 7px : 11px;
+        width: root.width - self.x - 26px; color: root.missing ? Theme.danger : Theme.text;
+        text: root.label; overflow: elide; font-size: root.compact ? 12px : 13px;
+        vertical-alignment: center;
+    }
+    Image {
+        x: root.width - 23px; width: 15px; height: 15px;
+        source: @image-url("icons/chevron.svg"); colorize: root.enabled ? Theme.muted : Theme.hairline;
+        transform-rotation: root.expanded ? 180deg : 0deg;
+        animate transform-rotation { duration: 120ms; easing: ease-out; }
+    }
+    Ring { active: hit.focused; width: parent.width + 6px; height: parent.height + 6px; border-radius: root.border-radius + 3px; }
+    hit := Hit {
+        label: root.label; enabled: root.enabled;
+        activate => {root.open();}
+        key-pressed(e) => {
+            if (e.text == Key.DownArrow || e.text == Key.UpArrow || e.text == Key.Return || e.text == " ") {root.open();return accept;}
+            return reject;
+        }
+    }
+    Timer { interval: 1ms; running: root.expanded && !root.reveal; triggered => {root.reveal = true;} }
+    Timer {
+        running: hit.hovered && !root.expanded && !root.tooltip-visible && title.preferred-width > title.width;
+        interval: 600ms;
+        triggered => { if (!root.expanded) {root.tooltip-visible = true; tooltip.show();} }
+    }
+    changed expanded => { if (!root.expanded) {root.reveal = false;} }
+    property <bool> has-hover: hit.hovered;
+    changed has-hover => { if (!self.has-hover && root.tooltip-visible) { tooltip.close(); root.tooltip-visible = false; } }
+    tooltip := PopupWindow {
+        width: min(280px, label-text.preferred-width + 20px);
+        x: root.width - self.width; y: root.height + 4px;
+        height: label-text.preferred-height + 12px;
+        Rectangle {
+            border-radius: 6px; background: Theme.text;
+            label-text := Text { x: 10px; width: parent.width - 20px; font-size: 12px; color: Theme.surface; text: root.label; wrap: word-wrap; vertical-alignment: center; }
+        }
+    }
+
+    popup := PopupWindow {
+        x: root.width - self.width; y: root.height + 3px;
+        width: root.menu-width; height: root.visible-height + (root.can-refresh ? 56px : 12px);
+        close-policy: close-on-click-outside;
+        forward-focus: nav;
+        nav := FocusScope {
+            focus-changed-event => { root.expanded = self.has-focus; }
+            key-pressed(e) => {
+                if (e.text == Key.Escape || e.text == Key.Tab) { popup.close(); root.expanded = false; hit.focus(); return accept; }
+                if (e.text == Key.UpArrow || e.text == Key.DownArrow) {
+                    root.cursor = mod(root.cursor + (e.text == Key.UpArrow ? -1 : 1) + root.choices.length, root.choices.length);
+                    root.reveal-current(); return accept;
+                }
+                if (e.text == Key.Return || e.text == " ") { root.select-row(root.cursor); return accept; }
+                return reject;
+            }
+            Rectangle {
+                y: root.reveal ? 2px : -2px; height: parent.height - 4px;
+                opacity: root.reveal ? 1 : 0;
+                animate y, opacity { duration: 120ms; easing: ease-out; }
+                border-radius: 12px; background: Theme.surface; border-width: 1px; border-color: Theme.frame;
+                drop-shadow-blur: 10px; drop-shadow-offset-y: 3px; drop-shadow-color: Theme.floating;
+                Flickable {
+                    y: 4px; height: root.visible-height; x: 4px; width: parent.width - 8px;
+                    content-width: self.width; content-height: root.total;
+                    content-y <=> root.scroll-position;
+                    for item[i] in root.choices: Rectangle {
+                        x: 2px; width: parent.width - 4px;
+                        y: item.offset * 1px; height: 38px; border-radius: 7px;
+                        background: row.has-hover ? Theme.hover : root.cursor == i ? Theme.active-bg : Theme.clear;
+                        if item.group != "": Text {
+                            x: 10px; y: -27px; height: 27px; width: parent.width - 20px;
+                            text: item.group; font-size: 12px; color: Theme.muted; vertical-alignment: center;
+                        }
+                        tag := Tag { x: 7px; text: item.tag; }
+                        name := Text {
+                            x: tag.width == 0px ? 10px : 14px + tag.width;
+                            width: badge.x - self.x - 4px; text: item.title; overflow: elide;
+                            font-size: 13px; vertical-alignment: center;
+                            color: item.missing ? Theme.danger : root.selected == i ? Theme.active-text : Theme.text;
+                        }
+                        badge := Text {
+                            x: parent.width - self.width - 26px; width: self.preferred-width;
+                            text: item.origin; font-size: 11px; color: Theme.muted; vertical-alignment: center;
+                        }
+                        if root.selected == i: Image { x: parent.width - 22px; width: 15px; height: 15px; source: @image-url("icons/check.svg"); colorize: Theme.accent; }
+                        row := TouchArea { mouse-cursor: pointer; clicked => { root.select-row(i); } }
+                    }
+                }
+                if root.can-refresh: Rectangle {
+                    y: parent.height - 44px; height: 44px;
+                    Rectangle { y: 0; height: 1px; background: Theme.divider; }
+                    Image { x: 13px; width: 17px; height: 17px; source: @image-url("icons/refresh.svg"); colorize: Theme.accent;
+                        transform-rotation: root.refreshing ? 360deg : 0deg; animate transform-rotation {duration: 350ms;} }
+                    Text { x: 39px; text: root.refreshing ? "刷新中…" : "刷新列表"; font-size: 13px; vertical-alignment: center; color: Theme.accent; }
+                    TouchArea { mouse-cursor: pointer; clicked => {if (!root.refreshing) {root.refresh();}} }
+                }
+            }
+        }
+    }
+}

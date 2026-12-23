@@ -1,3 +1,5 @@
+import { ImeDropdown, ImeChoice } from "ime_dropdown.slint";
+export { ImeChoice }
 import { Theme } from "Theme.slint";
 import { Button, WindowButton } from "Button.slint";
 import { ModeCard } from "ModeCard.slint";
@@ -9,12 +11,16 @@ import { Hero, Brand } from "Hero.slint";
 
 export { Theme }
 export struct Preferences {
-    pinyin: bool,
+    native-mode: bool,
     duration: int,
     hotkeys: bool,
     block-space: bool,
+    block-win-space: bool,
     admin: bool,
     startup: bool,
+    key-method: int,
+    secondary: string,
+    allow-unknown: bool,
 }
 
 component Heading inherits Text {
@@ -37,21 +43,48 @@ export component SettingsWindow inherits Window {
     in property <string> version;
     in property <bool> elevated;
     in property <bool> blocked;
+    in property <[ImeChoice]> profiles;
+    in property <[ImeChoice]> partners;
+    in property <[ImeChoice]> methods;
+    in property <int> profile-index: -1;
+    in property <bool> profile-missing;
+    in property <bool> customizable;
+    in property <bool> can-toggle;
+    in property <bool> other-dirty;
+    in property <bool> refreshing;
+    in property <bool> testing;
+    in-out property <string> test-status;
+    in property <bool> test-ok;
+    private property <int> key-method;
+    private property <string> secondary;
+    private property <bool> show-method: root.native-mode && root.customizable && !root.profile-missing;
+    private property <bool> manual-key: root.show-method && root.key-method != 0;
+    out property <bool> key-blocked: root.manual-key && !permit.checked;
+    in-out property <int> partner-index: -1;
+    callback select-profile(string);
+    callback refresh-profiles();
+    callback add-language();
+    callback test-switch();
     in-out property <string> failure;
     in-out property <bool> saved;
     in-out property <bool> busy;
     private property <Preferences> baseline;
-    private property <bool> pinyin;
+    private property <bool> native-mode;
     out property <Preferences> draft: {
-        pinyin: root.pinyin, duration: duration.value, hotkeys: shortcuts.checked,
-        block-space: space.checked, admin: admin.checked, startup: startup.checked,
+        native-mode: root.native-mode, duration: duration.value, hotkeys: shortcuts.checked,
+        block-space: space.checked, block-win-space: win.checked,
+        admin: admin.checked, startup: startup.checked, key-method: root.key-method,
+        secondary: root.secondary, allow-unknown: permit.checked,
     };
-    out property <bool> dirty: root.draft != root.baseline;
+    out property <bool> dirty: root.draft != root.baseline || root.other-dirty;
     out property <bool> needs-admin: admin.checked && !root.elevated;
     out property <bool> confirming;
     out property <bool> restart;
     private property <bool> exiting;
     private property <string> hint: root.failure != "" ? root.failure
+        : root.profile-missing ? "所选输入法已卸载或停用。请重新选择，原有设置会保留。"
+        : root.profile-index < 0 ? "请先选择要配置的输入法。"
+        : !root.native-mode && root.secondary != "" && partner.selected < 0 ? "输入法 B 已卸载或停用，请重新选择。"
         : root.dirty && root.needs-admin ? "保存后将以管理员身份重新启动"
         : root.elevated && !admin.checked && root.baseline.admin ? "下次启动将使用普通模式。"
         : root.blocked && !startup.checked ? "Windows 已禁用本程序自启。重新勾选后保存即可启用。"
@@ -66,10 +99,18 @@ export component SettingsWindow inherits Window {
 
     public function load-values(v: Preferences) {
         root.baseline = v;
-        root.pinyin = v.pinyin;
+        root.edit-values(v);
+    }
+    public function edit-values(v: Preferences) {
+        root.native-mode = v.native-mode;
+        root.key-method = v.key-method;
+        root.secondary = v.secondary;
+        permit.checked = v.allow-unknown;
+        root.test-status = "";
         duration.value = v.duration;
         shortcuts.checked = v.hotkeys;
         space.checked = v.block-space;
+        win.checked = v.block-win-space;
         admin.checked = v.admin;
         startup.checked = v.startup;
         root.failure = "";
@@ -101,7 +142,7 @@ export component SettingsWindow inherits Window {
 
     // The blurred footer overlaps the scrolling viewport. Include it when
     // revealing rows reached by Tab, even after a warning changes its height.
-    private property <bool> bottom-focus: admin.tabbed || startup.tabbed;
+    private property <bool> bottom-focus: win.tabbed || space.tabbed || admin.tabbed || startup.tabbed;
     changed bottom-focus => {
         if (root.bottom-focus) { root.reveal-bottom(); }
     }
@@ -163,44 +204,121 @@ export component SettingsWindow inherits Window {
 
         scroll := Flickable {
             x: 0; y: 36px; width: root.width; height: root.height - self.y;
-            content-width: self.width; content-height: 778px + footer.height;
+            content-width: self.width; content-height: body.height + footer.height;
             mouse-drag-pan-enabled: false;
             body := Rectangle {
-                x: 24px; y: 0; width: root.width - 48px; height: 778px;
+                x: 24px; y: 0; width: root.width - 48px; height: 789px + tuning.height;
                 Hero { y: 0; version: root.version; admin: root.elevated; }
+                Text {
+                    x: body.width - 174px; width: 174px; y: 11px; height: 20px;
+                    text: "输入法配置"; color: Theme.muted; font-size: 12px;
+                    horizontal-alignment: right; vertical-alignment: center;
+                }
+                ImeDropdown {
+                    x: body.width - 174px; y: 35px; width: 174px;
+                    choices: root.profiles; selected: root.profile-index; missing: root.profile-missing;
+                    enabled: root.profiles.length > 1 || (root.profiles.length == 1 && root.profile-index < 0);
+                    can-refresh: true; refreshing: root.refreshing;
+                    choose(id, idx) => {root.select-profile(id);}
+                    refresh => {root.refresh-profiles();}
+                }
                 Heading { y: 117px; text: "切换方式"; }
+                if root.profiles.length <= 1: Rectangle {
+                    x: 118px; width: body.width - 118px; y: 114px; height: 28px;
+                    Text {
+                        width: parent.width - 30px; x: 0;
+                        text: root.profiles.length == 1 ? "仅检测到 1 种输入法，前往 Windows 设置添加" : "前往 Windows 设置添加输入法";
+                        color: add-hit.has-hover ? Theme.accent : Theme.muted; font-size: 12px;
+                        horizontal-alignment: right; vertical-alignment: center;
+                    }
+                    add-hit := TouchArea { x: 0; width: parent.width - 30px; mouse-cursor: pointer; clicked => {root.add-language();} }
+                    Image { x: parent.width - 21px; width: 16px; height: 16px;
+                        source: @image-url("icons/refresh.svg"); colorize: Theme.accent;
+                        transform-rotation: root.refreshing ? 360deg : 0deg; animate transform-rotation {duration: 350ms;} }
+                    TouchArea { x: parent.width - 28px; width: 28px; mouse-cursor: pointer; clicked => {root.refresh-profiles();} }
+                }
                 ModeCard {
                     x: 0; y: 150px; width: (body.width - 14px) / 2;
-                    selected: !root.pinyin;
-                    choose => { root.pinyin = false; }
+                    selected: !root.native-mode;
+                    choose => { root.native-mode = false; root.test-status = ""; root.failure = ""; }
                 }
                 ModeCard {
                     x: (body.width + 14px) / 2; y: 150px; width: (body.width - 14px) / 2;
-                    selected: root.pinyin; pinyin: true;
-                    choose => { root.pinyin = true; }
+                    selected: root.native-mode; native-mode: true;
+                    choose => {
+                        if (root.can-toggle) { root.native-mode = true; root.failure = ""; }
+                        else { root.failure = "此键盘不支持内部模式切换，请选择中文、日语或韩语输入法。"; }
+                    }
                 }
-                duration := DurationCard { y: 304px; }
-                Heading { y: 431px; text: "快捷键"; }
+                partner := ImeDropdown {
+                    visible: !root.native-mode;
+                    x: 16px; y: 242px; width: (body.width - 14px) / 2 - 32px;
+                    compact: true; menu-width: 230px; height-limit: 320px;
+                    choices: root.partners; selected: root.partner-index;
+                    missing: root.secondary != "" && self.selected < 0;
+                    enabled: root.partners.length > 1 || self.missing;
+                    placeholder: "循环全部（默认）";
+                    choose(id, idx) => {root.secondary=id;root.partner-index=idx;root.failure="";}
+                }
+                tuning := Rectangle {
+                    x: 0; y: 304px; width: parent.width; clip: true;
+                    height: root.show-method ? (root.manual-key ? 157px : 107px) : 0px;
+                    animate height {duration: 150ms; easing: ease-out;}
+                    Card {
+                        y: 0px; height: root.manual-key ? 143px : 93px;
+                        Text { x: 16px; y: 10px; height: 22px; text: "中英切换键"; color: Theme.text; font-size: 14px; font-weight: 600; }
+                        Text { x: 16px; y: 36px; height: 20px; width: 250px; text: "需与输入法自身的中英文切换键一致"; font-size: 12px; color: Theme.muted; }
+                        ImeDropdown {
+                            x: 253px; y: 17px; width: 134px; compact: true; menu-width: 190px;
+                            choices: root.methods; selected: root.key-method;
+                            choose(k, idx) => {
+                                root.key-method = idx;
+                                root.test-status = "";
+                                root.failure = "";
+                                if (idx == 0) { permit.checked = false; }
+                            }
+                        }
+                        Button { x: 396px; y: 15px; width: 101px; play: !root.testing; label: root.testing ? "测试中…" : "测试切换";
+                            enabled: !root.testing && !root.key-blocked; clicked => {root.test-switch();} }
+                        Text { x: 16px; y: 62px; height: 22px; width: parent.width - 30px;
+                            text: root.key-blocked ? "外部应用的组字状态无法确认。请开启下方开关，或改用「推荐方式」。"
+                                : root.test-status != "" ? root.test-status
+                                : root.manual-key ? "请先完成组字。测试时请在 1.5 秒内切回输入框。" : "测试时请在 1.5 秒内切回要使用的输入框";
+                            overflow: elide; font-size: 12px;
+                            color: root.key-blocked ? Theme.active-text : root.test-status == "" ? Theme.muted : root.test-ok ? Theme.ok : Theme.danger; }
+                        permit := Toggle { visible: root.manual-key; x: 1px; y: 92px; height: 49px; width: parent.width - 2px;
+                            label: "允许在外部应用模拟按键（可能提交未完成的输入）"; icon: @image-url("icons/shield.svg");
+                            changed checked => { root.test-status = ""; root.failure = ""; }
+                        }
+                    }
+                }
+                lower := Rectangle {
+                x: 0; y: 304px + tuning.height; width: body.width; height: 485px;
+                duration := DurationCard { y: 0; }
+                Heading { y: 127px; text: "快捷键"; }
                 Card {
-                    y: 464px; height: 149px;
+                    y: 160px; height: 160px;
                     shortcuts := Toggle {
-                        x: 1px; y: 1px; width: parent.width - 2px; height: 73px;
+                        x: 1px; y: 1px; width: parent.width - 2px; height: 68px;
                         icon: @image-url("icons/keyboard-off.svg"); label: "关闭系统切换快捷键"; details: true;
                         ctrl := Keycap { x: 0; label: "Ctrl+Shift"; }
                         Text { x: ctrl.width + 8px; text: "与"; width: 13px; font-size: 12px; color: Theme.muted; vertical-alignment: center; }
                         Keycap { x: ctrl.width + 29px; label: "Alt+Shift"; }
                     }
-                    Line { y: 74px; }
+                    Line { y: 69px; }
                     space := Toggle {
-                        x: 1px; y: 75px; width: parent.width - 2px; height: 73px;
-                        icon: @image-url("icons/shield-check.svg"); label: "拦截 Ctrl+Space"; details: true;
-                        win := Keycap { x: 0; label: "Win+Space"; }
-                        Text { x: win.width + 8px; width: 150px; text: "始终拦截"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                        x: 1px; y: 70px; width: parent.width - 2px; height: 44px;
+                        icon: @image-url("icons/shield-check.svg"); label: "拦截 Ctrl+Space";
+                    }
+                    Line { y: 114px; }
+                    win := Toggle {
+                        x: 1px; y: 115px; width: parent.width - 2px; height: 44px;
+                        icon: @image-url("icons/exchange.svg"); label: "拦截 Win+Space";
                     }
                 }
-                Heading { y: 634px; text: "运行与启动"; }
+                Heading { y: 341px; text: "运行与启动"; }
                 Card {
-                    y: 664px; height: 99px;
+                    y: 371px; height: 99px;
                     admin := Toggle {
                         x: 1px; y: 1px; width: parent.width - 2px; height: 48px;
                         icon: @image-url("icons/shield.svg"); label: "以管理员身份运行";
@@ -210,6 +328,7 @@ export component SettingsWindow inherits Window {
                         x: 1px; y: 50px; width: parent.width - 2px; height: 48px;
                         icon: @image-url("icons/power.svg"); label: "开机自动启动";
                     }
+                }
                 }
             }
         }

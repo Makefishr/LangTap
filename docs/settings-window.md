@@ -27,11 +27,29 @@ let _ = slint::invoke_from_event_loop(|| {
 
 | 界面值 | 业务值 |
 | --- | --- |
-| 两张模式卡 | `switching_method`，键盘布局或微软拼音内部中英模式 |
+| 两张模式卡 | `switching_method`，循环切换键盘布局或切换当前输入法的本地语言与英文模式 |
 | 时长 2 到 20 | `long_press_ms`，每格 100 毫秒，默认 1000 毫秒 |
-| 两个快捷键开关 | `disable_system_hotkeys` 和 `block_ctrl_space` |
+| 三个快捷键开关 | `disable_system_hotkeys`、`block_ctrl_space` 和 `block_win_space` |
 | 运行权限开关 | `run_as_administrator`，徽章单独展示当前实际权限 |
 | 开机启动开关 | `autostart` 以及任务管理器的禁用状态 |
+
+「切换输入模式」对应 `Method::ImeNativeMode`。它读取 `microsoft_pinyin_mode` 和 `ime_native_mode`，写入时保留旧字段值 `microsoft_pinyin_mode`，便于旧版读取。未设置 `block_win_space` 时沿用旧版的拦截行为。两个空格快捷键可以分别配置。
+
+布局模式在键盘消息线程处理短按时读取完整的 HKL 列表。内部模式跳过枚举，因此只有一个微软拼音布局也能正常切换。IME 工作线程负责串行处理请求和回读状态。
+
+## 手动档案
+
+`src/ime/catalog.rs` 用 TSF 枚举已启用的键盘服务和普通键盘，再按 HKL 补充旧式输入法。TIP 以语言、CLSID 和配置 GUID 组成标识，同一布局下的服务分别保存。系统可解析的键盘优先使用语言和 KLID。枚举时过滤手写等非键盘服务以及 TIP 的重复布局。
+
+`Settings.selected_ime` 指定当前档案，`ime_profiles` 保存各自的切换方式、B 目标、切换键、组字保护、时长和两项空格键拦截。其余全局选项由所有档案共享。旧配置在首次绑定时迁移。只有一个可用输入法时首次启动直接绑定，多项时等待手动选择。找不到已保存的标识时保留原档案并提示重新选择。
+
+`Editor` 切换前保存当前草稿，分开比较选中项、可见的设置值及其他档案的草稿。保存时一起提交，取消时一起放弃。托盘只在没有未保存草稿时切换档案，不改动 Windows 的输入语言、自启或系统快捷键。当前输入法只用于短按执行前的身份校验和明确指定的 A/B 切换，不触发自动选择。
+
+`ui/ime_dropdown.slint` 是独立的浮动弹层。`src/ime/keys.rs` 只在用户明确指定按键时工作，对于外部输入框，无法确认组字状态时默认跳过。设置页会在测试前提示用户开启该档案的模拟按键权限，或改用推荐方式。切换不同自定义按键时保留同一档案的选择，改回推荐方式时关闭模拟。
+
+A/B 配对和循环切换共用 `Target::restore_native`。在 Windows 的按窗口模式下，通过前台 HKL 和已启用的配置判断，无法唯一确定时取消操作。此模式下不会使用桌面范围的 `TF_IPPMF_FORSESSION` 激活。
+
+`src/ime/vendor.rs` 处理搜狗拼音、微信输入法和小狼毫。搜狗优先修改本地输入标志，微信优先请求打开或关闭。小狼毫使用[服务窗口的命令处理接口](https://github.com/rime/weasel/blob/master/WeaselIPCServer/WeaselServerImpl.cpp)和[ASCII 命令编号](https://github.com/rime/weasel/blob/master/include/resource.h)，只联系当前桌面的服务。切换前后会核对输入框、布局和活动服务。读回确认前不会报告成功。
 
 保存沿用 `crate::save_settings(settings, explicit)`。仅在用户实际改变开机启动开关时传入 `explicit = true`。任务管理器禁用自启时，保存其他选项会保持原有登记意图。保存失败保留草稿，成功后更新比较基准并显示两秒反馈。需要提权时先显示确认，再交给原流程。
 

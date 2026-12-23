@@ -30,17 +30,17 @@ export component Hero inherits Rectangle {
         version-text := Text { text: "v" + root.version; color: Theme.badge-text; font-family: Theme.latin; font-weight: 600; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
     }
     Text {
-        x: 81px; y: 54px; height: 22px; width: 310px;
-        text: "短按切换中英文，长按开启大写锁定"; color: Theme.muted; font-size: 13px; vertical-alignment: center;
+        x: 81px; y: 54px; height: 22px; width: 251px;
+        text: "短按切换输入语言，长按开启大写锁定。"; color: Theme.muted; font-size: 13px; vertical-alignment: center;
     }
-    Rectangle {
-        x: parent.width - self.width; y: 33px;
-        width: mode.preferred-width + 37px; height: 28px; border-radius: 14px;
-        background: root.admin ? Theme.ok-bg : Theme.badge;
-        Rectangle { x: 12px; width: 7px; height: 7px; border-radius: 4px; background: root.admin ? Theme.ok-dot : Theme.off; }
+    if root.admin: Rectangle {
+        x: name.x + name.width + version-text.preferred-width + 35px; y: 23px;
+        width: 71px; height: 22px; border-radius: 11px;
+        background: Theme.ok-bg;
+        Rectangle { x: 9px; width: 7px; height: 7px; border-radius: 4px; background: Theme.ok-dot; }
         mode := Text {
-            x: 25px; text: root.admin ? "管理员模式" : "普通模式";
-            color: root.admin ? Theme.ok : Theme.badge-text; font-size: 12px; font-weight: 500; vertical-alignment: center;
+            x: 21px; text: "管理员";
+            color: Theme.ok; font-size: 12px; font-weight: 500; vertical-alignment: center;
         }
     }
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.frame; }

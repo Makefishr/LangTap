@@ -6,6 +6,7 @@ export component Button inherits Rectangle {
     in property <bool> primary;
     in property <bool> dangerous;
     in property <bool> folder;
+    in property <bool> play;
     in property <bool> enabled: true;
     out property <bool> has-key-focus: hit.has-focus;
     public function take-focus() { hit.focus(); }
@@ -29,8 +30,12 @@ export component Button inherits Rectangle {
         colorize: Theme.icon;
         x: 14px; width: 18px; height: 18px;
     }
+    if root.play: Image {
+        source: @image-url("icons/play.svg"); colorize: Theme.accent;
+        x: 12px; width: 14px; height: 14px;
+    }
     Text {
-        x: root.folder ? 22px : 0px;
+        x: root.folder ? 22px : root.play ? 18px : 0px;
         width: parent.width - self.x;
         text: root.label;
         color: root.primary || root.dangerous ? Theme.white : Theme.text;

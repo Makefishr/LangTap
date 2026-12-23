@@ -3,8 +3,12 @@ import { Card } from "Card.slint";
 import { Hit, Ring } from "Hit.slint";
 
 export component ModeCard inherits Rectangle {
-    in property <bool> pinyin;
+    in property <bool> native-mode;
     in property <bool> selected;
+    private property <string> title: native-mode ? "切换输入模式" : "切换键盘布局";
+    private property <string> caption: native-mode
+        ? "在当前输入法内切换本地语言与英文\n支持简中、繁中、日语和韩语"
+        : "按顺序循环切换已安装的键盘布局\n至少需要两种布局";
     callback choose();
     height: 140px;
     forward-focus: hit;
@@ -16,35 +20,23 @@ export component ModeCard inherits Rectangle {
         drop-shadow-blur: hit.hovered ? 6px : 3px;
         animate y, drop-shadow-blur { duration: 120ms; easing: ease-out; }
 
-        if !root.pinyin: Image {
-            y: 23px; width: 38px; height: 38px;
-            source: @image-url("icons/keyboard.svg");
+        Image {
+            y: 14px; width: 36px; height: 36px;
+            source: root.native-mode ? @image-url("icons/languages.svg") : @image-url("icons/keyboard.svg");
             colorize: root.selected ? Theme.accent : Theme.icon;
         }
-        if root.pinyin: Text {
-            text: "中 / EN";
-            color: root.selected ? Theme.accent : Theme.icon;
-            font-size: 24px; font-weight: 650;
-            y: 23px; height: 38px;
-            horizontal-alignment: center; vertical-alignment: center;
-        }
         Text {
-            y: 68px; height: 23px;
-            text: root.pinyin ? "仅切换中英模式" : "切换输入法";
+            y: 54px; height: 23px;
+            text: root.title;
             color: root.selected ? Theme.active-text : Theme.text;
             font-size: 15px; font-weight: 600;
             horizontal-alignment: center; vertical-alignment: center;
         }
-        if root.pinyin: Text {
-            y: 96px; height: 20px; text: "微软拼音内切换";
+        if root.native-mode || !root.selected: Text {
+            x: 8px; y: 82px; width: parent.width - 16px; height: 42px;
+            text: root.caption;
             color: Theme.muted; font-size: 12px;
             horizontal-alignment: center; vertical-alignment: center;
-        }
-        if !root.pinyin: HorizontalLayout {
-            y: 96px; height: 20px; width: 100%; spacing: 6px; alignment: center;
-            Text { text: "英文键盘"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
-            Image { width: 14px; source: @image-url("icons/exchange.svg"); colorize: Theme.muted; image-fit: contain; }
-            Text { text: "微软拼音"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
         }
         Rectangle {
             property <float> amount: root.selected ? 1 : 0;
@@ -62,7 +54,7 @@ export component ModeCard inherits Rectangle {
     }
     Ring { x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px; border-radius: 15px; active: hit.focused; }
     hit := Hit {
-        label: root.pinyin ? "仅切换中英模式" : "切换输入法";
+        label: root.title + "，" + root.caption;
         activate => { root.choose(); }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "langtap"
-version = "3.2.0"
+version = "3.3.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -21,7 +21,10 @@ serde_json = "1"
 winreg = "0.56"
 base64 = "0.22"
 roxmltree = "0.21"
-windows = { version = "0.62", features = ["Win32_System_TaskScheduler","Win32_System_Com","Win32_System_Variant","Win32_System_Ole"] }
+windows = { version = "0.62", features = [
+ "Win32_System_TaskScheduler", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Ole",
+ "Win32_UI_TextServices", "Win32_UI_Input_KeyboardAndMouse",
+] }
 windows-sys = { version = "0.61", features = [
  "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm",
  "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Authentication_Identity", "Win32_System_Console",

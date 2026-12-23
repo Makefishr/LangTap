@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -15,28 +16,116 @@ use std::{
 pub enum Method {
     #[default]
     KeyboardLayouts,
-    MicrosoftPinyinMode,
+    // Keep writing the v3.2 key so an older binary can still read saved settings.
+    #[serde(rename = "microsoft_pinyin_mode", alias = "ime_native_mode")]
+    ImeNativeMode,
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToggleKey {
+    #[default]
+    Recommended,
+    LeftShift,
+    RightShift,
+    LeftCtrl,
+    RightCtrl,
+    CtrlSpace,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImeSettings {
+    pub switching_method: Method,
+    pub block_ctrl_space: bool,
+    pub block_win_space: bool,
+    pub long_press_ms: u32,
+    pub toggle_key: ToggleKey,
+    pub secondary: Option<String>,
+    pub allow_unknown_composition: bool,
+}
+impl Default for ImeSettings {
+    fn default() -> Self {
+        Self {
+            switching_method: Method::default(),
+            block_ctrl_space: true,
+            block_win_space: true,
+            long_press_ms: 1000,
+            toggle_key: ToggleKey::Recommended,
+            secondary: None,
+            allow_unknown_composition: false,
+        }
+    }
+}
+
+impl ImeSettings {
+    pub fn initial(legacy: Option<Self>, native: bool) -> Self {
+        let mut options = legacy.unwrap_or_else(|| Self {
+            switching_method: if native {
+                Method::ImeNativeMode
+            } else {
+                Method::KeyboardLayouts
+            },
+            ..Self::default()
+        });
+        if !native {
+            options.switching_method = Method::KeyboardLayouts;
+        }
+        options
+    }
+    fn valid(&self) -> bool {
+        (200..=2000).contains(&self.long_press_ms)
+            && self.long_press_ms.is_multiple_of(100)
+            && self.secondary.as_ref().is_none_or(|v| !v.trim().is_empty())
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub run_as_administrator: bool,
-    pub switching_method: Method,
     pub disable_system_hotkeys: bool,
-    pub block_ctrl_space: bool,
     pub autostart: Option<bool>,
-    pub long_press_ms: u32,
+    pub selected_ime: Option<String>,
+    pub ime_profiles: BTreeMap<String, ImeSettings>,
+    // Older settings store the profile fields at top level. Consume them once
+    // when binding the first profile. New profiles never copy their neighbour.
+    #[serde(
+        flatten,
+        deserialize_with = "legacy_fields",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub legacy: Option<ImeSettings>,
+}
+
+// A legacy file with explicit default values is different from a new installation.
+// Keep the flat fields until the first profile is chosen, including across CLI saves.
+fn legacy_fields<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ImeSettings>, D::Error> {
+    let fields = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
+    if ![
+        "switching_method",
+        "long_press_ms",
+        "block_ctrl_space",
+        "block_win_space",
+    ]
+    .iter()
+    .any(|key| fields.contains_key(*key))
+    {
+        return Ok(None);
+    }
+    serde_json::from_value(fields.into())
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
             run_as_administrator: false,
-            switching_method: Method::default(),
             disable_system_hotkeys: true,
-            block_ctrl_space: true,
             autostart: None,
-            long_press_ms: 1000,
+            selected_ime: None,
+            ime_profiles: BTreeMap::new(),
+            legacy: None,
         }
     }
 }
@@ -51,6 +140,24 @@ pub fn dir() -> PathBuf {
 }
 
 impl Settings {
+    pub fn active(&self) -> ImeSettings {
+        self.selected_ime
+            .as_ref()
+            .and_then(|key| self.ime_profiles.get(key))
+            .or(self.legacy.as_ref())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn select(&mut self, id: &str, native: bool) {
+        let first = self.selected_ime.is_none() && self.ime_profiles.is_empty();
+        let legacy = self.legacy.take().filter(|_| first);
+        self.ime_profiles
+            .entry(id.to_owned())
+            .or_insert_with(|| ImeSettings::initial(legacy, native));
+        self.selected_ime = Some(id.to_owned());
+    }
+
     pub fn read() -> io::Result<Self> {
         Self::read_from(&dir().join("settings.json"))
     }
@@ -84,10 +191,16 @@ impl Settings {
 fn decode(bytes: &[u8]) -> serde_json::Result<Settings> {
     let obj: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)?;
     let settings: Settings = serde_json::from_value(obj.into())?;
-    if !(200..=2000).contains(&settings.long_press_ms)
-        || !settings.long_press_ms.is_multiple_of(100)
+    if settings.legacy.as_ref().is_some_and(|p| !p.valid())
+        || settings
+            .selected_ime
+            .as_ref()
+            .is_some_and(|id| !settings.ime_profiles.contains_key(id))
+        || settings.ime_profiles.iter().any(|(id, p)| {
+            id.trim().is_empty() || !p.valid() || p.secondary.as_deref() == Some(id.as_str())
+        })
     {
-        return Err(serde::de::Error::custom("invalid long_press_ms"));
+        return Err(serde::de::Error::custom("invalid IME configuration"));
     }
     Ok(settings)
 }
@@ -278,11 +391,65 @@ mod tests {
     }
 
     #[test]
+    fn explicit_defaults_migrate_even_after_a_global_only_save() {
+        let old = decode(br#"{"switching_method":"keyboard_layouts","long_press_ms":1000,"block_ctrl_space":true,"block_win_space":true}"#).unwrap();
+        let mut upgraded = decode(&serde_json::to_vec(&old).unwrap()).unwrap();
+        upgraded.select("tip:one", true);
+        assert_eq!(upgraded.active().switching_method, Method::KeyboardLayouts);
+        upgraded.select("tip:two", true);
+        assert_eq!(upgraded.active().switching_method, Method::ImeNativeMode);
+        let mut fresh = decode(br#"{"autostart":true}"#).unwrap();
+        fresh.select("tip:one", true);
+        assert_eq!(fresh.active().switching_method, Method::ImeNativeMode);
+    }
+
+    #[test]
+    fn manual_profiles_preserve_old_values_once_and_survive_restarts() {
+        let mut s = decode(br#"{"switching_method":"microsoft_pinyin_mode","long_press_ms":1300,"block_ctrl_space":false,"disable_system_hotkeys":false,"autostart":true}"#).unwrap();
+        s.select("tip:a", true);
+        let original = s.active();
+        assert_eq!(original.long_press_ms, 1300);
+        assert!(!original.block_ctrl_space);
+        s.select("tip:b", true);
+        assert_eq!(s.active().long_press_ms, 1000);
+        assert!(s.active().block_ctrl_space);
+        let second = s.ime_profiles.get_mut("tip:b").unwrap();
+        second.toggle_key = ToggleKey::RightShift;
+        second.long_press_ms = 500;
+        second.block_win_space = false;
+        second.secondary = Some("tip:a".into());
+        let encoded = serde_json::to_vec(&s).unwrap();
+        let mut restored = decode(&encoded).unwrap();
+        assert_eq!(restored, s);
+        restored.select("tip:a", true);
+        assert_eq!(restored.active(), original);
+        restored.select("tip:b", true);
+        assert_eq!(restored.active(), s.active());
+        assert!(!restored.disable_system_hotkeys);
+        assert_eq!(restored.autostart, Some(true));
+    }
+
+    #[test]
+    fn invalid_profiles_cannot_overwrite_settings() {
+        for bad in [
+            r#"{"selected_ime":"missing","ime_profiles":{}}"#,
+            r#"{"ime_profiles":{"a":{"long_press_ms": 251}}}"#,
+            r#"{"ime_profiles":{"a":{"secondary":"a"}}}"#,
+            r#"{"ime_profiles":{"a":{"toggle_key":"something_else"}}}"#,
+        ] {
+            assert!(decode(bad.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
     fn long_press_settings() {
-        assert_eq!(decode(b"{}").unwrap().long_press_ms, 1000);
+        assert_eq!(decode(b"{}").unwrap().active().long_press_ms, 1000);
         for v in (200..=2000).step_by(100) {
             let s = Settings {
-                long_press_ms: v,
+                legacy: Some(ImeSettings {
+                    long_press_ms: v,
+                    ..Default::default()
+                }),
                 ..Settings::default()
             };
             assert_eq!(decode(&serde_json::to_vec(&s).unwrap()).unwrap(), s);
@@ -301,11 +468,29 @@ mod tests {
     #[test]
     fn old_settings() {
         let s = decode(br#"{"switching_method":"microsoft_pinyin_mode","unknown":42}"#).unwrap();
-        assert_eq!(s.switching_method, Method::MicrosoftPinyinMode);
-        assert!(s.block_ctrl_space && s.disable_system_hotkeys);
+        assert_eq!(s.active().switching_method, Method::ImeNativeMode);
+        let generic = decode(br#"{"switching_method":"ime_native_mode"}"#).unwrap();
+        assert_eq!(s, generic);
+        assert_eq!(
+            serde_json::to_value(generic).unwrap()["switching_method"],
+            "microsoft_pinyin_mode"
+        );
+        assert!(s.active().block_ctrl_space && s.disable_system_hotkeys);
         assert_eq!(s.autostart, None);
         assert_eq!(decode(&serde_json::to_vec(&s).unwrap()).unwrap(), s);
     }
+    #[test]
+    fn win_space_is_blocked_by_default_but_can_be_released_independently() {
+        let old = decode(br#"{"switching_method":"microsoft_pinyin_mode"}"#).unwrap();
+        let new =
+            decode(br#"{"switching_method":"microsoft_pinyin_mode","block_win_space":false}"#)
+                .unwrap();
+        assert_ne!(old, new);
+        assert_eq!(old.active().block_ctrl_space, new.active().block_ctrl_space);
+        assert_eq!(serde_json::to_value(old).unwrap()["block_win_space"], true);
+        assert_eq!(serde_json::to_value(new).unwrap()["block_win_space"], false);
+    }
+
     #[test]
     fn invalid_settings_are_not_silently_overwritten() {
         for s in [
@@ -313,6 +498,7 @@ mod tests {
             "null",
             r#"{"autostart":0}"#,
             r#"{"block_ctrl_space":null}"#,
+            r#"{"block_win_space":null}"#,
             r#"{"switching_method":"other"}"#,
         ] {
             assert!(decode(s.as_bytes()).is_err());

@@ -35,8 +35,8 @@ enum Registration {
 trait Runtime {
     fn elevated(&self) -> bool;
     fn load(&self) -> io::Result<Settings>;
-    fn save(&mut self, settings: Settings) -> io::Result<()>;
-    fn configure_hook(&mut self, settings: Settings);
+    fn save(&mut self, settings: &Settings) -> io::Result<()>;
+    fn configure_hook(&mut self, settings: &Settings);
     fn hotkeys(&mut self, disable: bool) -> io::Result<()>;
     fn registered(&self) -> io::Result<bool>;
     fn reset_approval(&mut self) -> io::Result<()>;
@@ -51,10 +51,10 @@ impl Runtime for WindowsRuntime {
     fn load(&self) -> io::Result<Settings> {
         Settings::read()
     }
-    fn save(&mut self, settings: Settings) -> io::Result<()> {
+    fn save(&mut self, settings: &Settings) -> io::Result<()> {
         settings.save()
     }
-    fn configure_hook(&mut self, settings: Settings) {
+    fn configure_hook(&mut self, settings: &Settings) {
         hook::configure(settings)
     }
     fn hotkeys(&mut self, disable: bool) -> io::Result<()> {
@@ -95,13 +95,13 @@ fn apply(
     );
     if interactive {
         // A failed save must leave the running hook and Windows settings alone.
-        runtime.save(s)?;
+        runtime.save(&s)?;
     } else if s.autostart.is_none() {
         // Migrate the registered intent, even if Startup Apps currently masks it.
         match runtime.registered() {
             Ok(registered) => {
                 s.autostart = Some(registered);
-                if let Err(e) = runtime.save(s) {
+                if let Err(e) = runtime.save(&s) {
                     s.autostart = None;
                     warnings.push(format!("自启偏好迁移失败：{e}"));
                 }
@@ -109,7 +109,7 @@ fn apply(
             Err(e) => warnings.push(format!("读取登录自启失败：{e}")),
         }
     }
-    runtime.configure_hook(s);
+    runtime.configure_hook(&s);
     if let Err(e) = runtime.hotkeys(s.disable_system_hotkeys) {
         warnings.push(format!("系统快捷键未能完整应用：{e}"));
     }
@@ -163,7 +163,7 @@ fn rollback_elevation(
     let mut latest = runtime.load()?;
     if latest.run_as_administrator {
         latest.run_as_administrator = false;
-        if let Err(e) = runtime.save(latest) {
+        if let Err(e) = runtime.save(&latest) {
             notices.push(format!("回滚管理员偏好失败：{e}"));
         }
     }
@@ -213,6 +213,19 @@ fn desktop(login: bool, task: bool, mut ready: Option<&str>) -> io::Result<()> {
         instance = retry;
     }
     loop {
+        if s.selected_ime.is_none()
+            && s.ime_profiles.is_empty()
+            && let Ok(list) = ime::catalog::list_installed_imes()
+        {
+            if let [only] = list.as_slice() {
+                s.select(&only.id, only.supports_mode());
+                if let Err(err) = s.save() {
+                    notices.push(format!("输入法配置迁移失败，当前仅在内存中生效。{err}"));
+                }
+            } else if list.len() > 1 {
+                notices.push("请在设置或托盘菜单中手动选择输入法配置。".to_owned());
+            }
+        }
         log(format!(
             "LangTap {} started, elevated={}",
             env!("CARGO_PKG_VERSION"),

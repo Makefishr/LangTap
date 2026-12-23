@@ -4,8 +4,8 @@
 101 ICON "app.ico"
 1 RT_MANIFEST "app.manifest"
 1 VERSIONINFO
- FILEVERSION 3,2,0,0
- PRODUCTVERSION 3,2,0,0
+ FILEVERSION 3,3,0,0
+ PRODUCTVERSION 3,3,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -17,12 +17,12 @@ BEGIN
   BEGIN
    VALUE "CompanyName", "Makefishr"
    VALUE "FileDescription", "LangTap"
-   VALUE "FileVersion", "3.2.0"
+   VALUE "FileVersion", "3.3.0"
    VALUE "InternalName", "LangTap"
    VALUE "OriginalFilename", "LangTap.exe"
    VALUE "LegalCopyright", "Copyright (c) 2026 Makefishr"
    VALUE "ProductName", "LangTap"
-   VALUE "ProductVersion", "3.2.0"
+   VALUE "ProductVersion", "3.3.0"
   END
  END
  BLOCK "VarFileInfo"

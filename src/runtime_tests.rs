@@ -23,17 +23,17 @@ impl Runtime for Fake {
         self.elevated
     }
     fn load(&self) -> io::Result<Settings> {
-        Ok(self.disk)
+        Ok(self.disk.clone())
     }
-    fn save(&mut self, settings: Settings) -> io::Result<()> {
+    fn save(&mut self, settings: &Settings) -> io::Result<()> {
         if self.fail_save {
             return Err(io::Error::other("disk full"));
         }
-        self.disk = settings;
+        self.disk = settings.clone();
         Ok(())
     }
-    fn configure_hook(&mut self, settings: Settings) {
-        self.hook = Some(settings);
+    fn configure_hook(&mut self, settings: &Settings) {
+        self.hook = Some(settings.clone());
     }
     fn hotkeys(&mut self, disable: bool) -> io::Result<()> {
         if self.fail_hotkeys {
@@ -76,10 +76,13 @@ fn preferences(enabled: bool, admin: bool) -> Settings {
     Settings {
         autostart: Some(enabled),
         run_as_administrator: admin,
-        block_ctrl_space: false,
         disable_system_hotkeys: false,
-        switching_method: Method::MicrosoftPinyinMode,
-        long_press_ms: 1000,
+        legacy: Some(data::ImeSettings {
+            block_ctrl_space: false,
+            switching_method: Method::ImeNativeMode,
+            ..Default::default()
+        }),
+        ..Default::default()
     }
 }
 fn save(changed: bool) -> ApplyMode {
@@ -112,7 +115,7 @@ fn unrelated_save_and_role_repairs_keep_windows_disabled() {
     };
     for admin in [false, true, false] {
         let s = preferences(true, admin);
-        let (elevate, warnings) = apply(&mut rt, s, save(false)).unwrap();
+        let (elevate, warnings) = apply(&mut rt, s.clone(), save(false)).unwrap();
         assert!(!elevate && warnings.is_empty());
         assert!(rt.blocked && rt.run);
         assert_eq!(rt.task, admin);
@@ -141,7 +144,7 @@ fn explicit_disable_clears_orphaned_approval_without_run_or_task() {
         ..Fake::default()
     };
     let disabled = preferences(false, false);
-    apply(&mut rt, disabled, save(false)).unwrap();
+    apply(&mut rt, disabled.clone(), save(false)).unwrap();
     assert!(rt.blocked);
     assert_eq!(
         apply(&mut rt, disabled, save(true)).unwrap(),
@@ -159,11 +162,14 @@ fn explicit_reenable_survives_admin_handoff_once() {
         ..Fake::default()
     };
     let s = preferences(true, true);
-    assert_eq!(apply(&mut rt, s, save(true)).unwrap(), (true, vec![]));
+    assert_eq!(
+        apply(&mut rt, s.clone(), save(true)).unwrap(),
+        (true, vec![])
+    );
     assert!(!rt.blocked && !rt.task);
     assert_eq!(rt.resets, 1);
     rt.elevated = true;
-    let saved = rt.disk;
+    let saved = rt.disk.clone();
     assert_eq!(
         apply(&mut rt, saved, ApplyMode::Startup).unwrap(),
         (false, vec![])
@@ -223,11 +229,14 @@ fn deleting_highest_task_requires_admin_even_when_admin_option_off() {
         ..Fake::default()
     };
     let s = preferences(false, false);
-    assert_eq!(apply(&mut rt, s, save(true)).unwrap(), (true, vec![]));
+    assert_eq!(
+        apply(&mut rt, s.clone(), save(true)).unwrap(),
+        (true, vec![])
+    );
     assert!(rt.task && rt.run);
     rt.elevated = true;
     assert_eq!(
-        apply(&mut rt, s, ApplyMode::Startup).unwrap(),
+        apply(&mut rt, s.clone(), ApplyMode::Startup).unwrap(),
         (false, vec![])
     );
     assert!(!rt.task && !rt.run);
@@ -237,16 +246,16 @@ fn deleting_highest_task_requires_admin_even_when_admin_option_off() {
 fn logon_never_prompts_or_rolls_back_and_matching_task_is_left_alone() {
     let s = preferences(true, true);
     let mut rt = Fake {
-        disk: s,
+        disk: s.clone(),
         run: true,
         ..Fake::default()
     };
-    let (elevate, warnings) = apply(&mut rt, s, ApplyMode::Startup).unwrap();
+    let (elevate, warnings) = apply(&mut rt, s.clone(), ApplyMode::Startup).unwrap();
     assert!(!elevate && warnings[0].contains("管理员权限"));
     assert_eq!(rt.disk, s);
     rt.task = true;
     assert_eq!(
-        apply(&mut rt, s, ApplyMode::Startup).unwrap(),
+        apply(&mut rt, s.clone(), ApplyMode::Startup).unwrap(),
         (false, vec![])
     );
     assert_eq!(rt.writes, 0);
@@ -259,13 +268,13 @@ fn independent_failures_keep_successful_changes_and_elevation_request() {
         ..Fake::default()
     };
     let s = preferences(true, false);
-    let (_, warnings) = apply(&mut rt, s, save(true)).unwrap();
+    let (_, warnings) = apply(&mut rt, s.clone(), save(true)).unwrap();
     assert!(warnings[0].contains("backup missing") && rt.run);
     assert_eq!(rt.hook, Some(s));
     rt.fail_scheduler = true;
     rt.fail_hotkeys = false;
     let admin = preferences(true, true);
-    let (elevate, warnings) = apply(&mut rt, admin, save(false)).unwrap();
+    let (elevate, warnings) = apply(&mut rt, admin.clone(), save(false)).unwrap();
     assert!(elevate && warnings[0].contains("scheduler offline"));
     assert_eq!(rt.disk, admin);
     assert_eq!(rt.hotkeys, Some(false));
@@ -279,12 +288,12 @@ fn cancelled_uac_reloads_latest_options_and_resumes_standard_startup() {
             ..Fake::default()
         };
         let s = preferences(enabled, true);
-        assert!(apply(&mut rt, s, save(true)).unwrap().0);
+        assert!(apply(&mut rt, s.clone(), save(true)).unwrap().0);
         // The restored process must not use the stale pre-dialog snapshot.
-        rt.disk.block_ctrl_space = true;
+        rt.disk.legacy.as_mut().unwrap().block_ctrl_space = true;
         let expected = Settings {
             run_as_administrator: false,
-            ..rt.disk
+            ..rt.disk.clone()
         };
         let mut notices = vec![];
         let resumed = rollback_elevation(
