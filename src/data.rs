@@ -205,10 +205,13 @@ fn decode(bytes: &[u8]) -> serde_json::Result<Settings> {
     Ok(settings)
 }
 
-fn temporary_name(nonce: u128) -> String {
+fn temporary_name(timestamp_ns: u128) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!(".settings-{}-{nonce}-{sequence}.tmp", std::process::id())
+    format!(
+        ".settings-{}-{timestamp_ns}-{sequence}.tmp",
+        std::process::id()
+    )
 }
 
 pub fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
@@ -216,11 +219,11 @@ pub fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("无效的数据目录"))?;
     fs::create_dir_all(parent)?;
-    let nonce = SystemTime::now()
+    let timestamp_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let temp = parent.join(temporary_name(nonce));
+    let temp = parent.join(temporary_name(timestamp_ns));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)

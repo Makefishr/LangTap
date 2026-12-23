@@ -11,6 +11,7 @@ use std::{
     thread::sleep,
     time::{Duration, Instant},
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayoutList, HKL as WinHkl};
 use windows_sys::Win32::{
     Foundation::HWND,
     UI::{
@@ -50,13 +51,7 @@ pub const TOO_FEW: &str = "可用键盘布局不足两个。只用一个输入�
 struct Layouts(Vec<Layout>);
 
 impl Layouts {
-    fn new(handles: impl IntoIterator<Item = Layout>) -> Result<Self, &'static str> {
-        let mut order = Vec::new();
-        for layout in handles {
-            if layout.0 != 0 && !order.contains(&layout) {
-                order.push(layout);
-            }
-        }
+    fn for_cycle(order: Vec<Layout>) -> Result<Self, &'static str> {
         if order.len() < 2 {
             return Err(TOO_FEW);
         }
@@ -183,10 +178,10 @@ enum Action {
 impl Switch {
     fn prepare(
         method: Method,
-        layouts: impl FnOnce() -> Result<Layouts, &'static str>,
+        layouts: impl FnOnce() -> Result<Vec<Layout>, &'static str>,
     ) -> Result<Self, &'static str> {
         match method {
-            Method::KeyboardLayouts => layouts().map(Self::Layouts),
+            Method::KeyboardLayouts => layouts().and_then(Layouts::for_cycle).map(Self::Layouts),
             Method::ImeNativeMode => Ok(Self::Internal),
         }
     }
@@ -288,27 +283,39 @@ fn apply_mode(
     Err("输入法模式切换未生效")
 }
 
-fn enumerate(mut query: impl FnMut(&mut [HKL]) -> i32) -> Result<Layouts, &'static str> {
+fn loaded_layouts() -> Result<Vec<Layout>, &'static str> {
+    // SAFETY: None queries the size. The binding passes the length of the
+    // borrowed output slice, which stays alive throughout the synchronous call.
+    read_layouts(|buffer| unsafe { GetKeyboardLayoutList(buffer) })
+}
+
+// A single HKL is valid for the catalog and for two TSF profiles sharing it.
+fn read_layouts(
+    mut query: impl FnMut(Option<&mut [WinHkl]>) -> i32,
+) -> Result<Vec<Layout>, &'static str> {
     const FAILED: &str = "无法读取系统键盘布局";
     for _ in 0..3 {
-        let count = query(&mut []);
+        let count = query(None);
         if count <= 0 || count == i32::MAX {
             return Err(FAILED);
         }
         // One spare slot distinguishes a complete snapshot from a growing list.
-        let mut buffer = vec![null_mut(); count as usize + 1];
-        let copied = query(&mut buffer);
-        if copied <= 0 {
+        let mut buffer = vec![WinHkl::default(); count as usize + 1];
+        let copied = query(Some(&mut buffer));
+        if copied <= 0 || copied as usize > buffer.len() {
             return Err(FAILED);
         }
-        if (copied as usize) < buffer.len() {
-            return Layouts::new(
-                buffer
-                    .into_iter()
-                    .take(copied as usize)
-                    .map(|h| Layout(h as usize)),
-            );
+        if copied as usize == buffer.len() {
+            continue;
         }
+        let mut order = Vec::with_capacity(copied as usize);
+        for handle in &buffer[..copied as usize] {
+            let layout = Layout(handle.0 as usize);
+            if !handle.is_invalid() && !order.contains(&layout) {
+                order.push(layout);
+            }
+        }
+        return Ok(order);
     }
     Err("系统键盘布局正在变化，请重试")
 }
@@ -394,16 +401,7 @@ impl Request {
         let switch = if method == Method::KeyboardLayouts && binding.secondary.is_some() {
             None
         } else {
-            Some(Switch::prepare(method, || {
-                enumerate(|buf| {
-                    let ptr = if buf.is_empty() {
-                        null_mut()
-                    } else {
-                        buf.as_mut_ptr()
-                    };
-                    unsafe { GetKeyboardLayoutList(buf.len() as i32, ptr) }
-                })
-            })?)
+            Some(Switch::prepare(method, loaded_layouts)?)
         };
         Ok(Self {
             foreground: fg as usize,
@@ -621,11 +619,16 @@ impl Target {
             return Err(FOCUS_CHANGED);
         }
         let scope = self.scope();
-        let hkl = scope.bridge(profile, &catalog::loaded_handles())?;
+        let tip = matches!(profile.kind, Kind::Tip(..)) && matches!(scope, Scope::Session);
+        // A session TIP can be activated by GUID even if the optional HKL bridge is unavailable.
+        let hkl = match loaded_layouts() {
+            Ok(layouts) => scope.bridge(profile, &layouts)?,
+            Err(_) if tip => None,
+            Err(error) => return Err(error),
+        };
         if !self.focused(current) {
             return Err(FOCUS_CHANGED);
         }
-        let tip = matches!(profile.kind, Kind::Tip(..)) && matches!(scope, Scope::Session);
         if tip {
             scope.request_session_tip(profile);
         }
@@ -861,7 +864,7 @@ mod tests {
 
     #[test]
     fn layout_restore_sets_the_native_bit_without_erasing_other_flags() {
-        let layouts = Switch::Layouts(Layouts::new([US, PINYIN]).unwrap());
+        let layouts = Switch::Layouts(Layouts::for_cycle(vec![US, PINYIN]).unwrap());
         let punctuation = Some(status(0x400, true));
         assert_eq!(
             layouts.decide(PINYIN, punctuation, false),
@@ -873,35 +876,77 @@ mod tests {
         );
     }
 
+    fn copy_layouts(buffer: &mut [WinHkl], layouts: &[Layout]) -> i32 {
+        for (slot, layout) in buffer.iter_mut().zip(layouts) {
+            *slot = WinHkl(layout.0 as _);
+        }
+        layouts.len().min(buffer.len()) as i32
+    }
+
+    fn snapshot(layouts: &[Layout]) -> Vec<Layout> {
+        read_layouts(|buffer| match buffer {
+            None => layouts.len() as i32,
+            Some(out) => copy_layouts(out, layouts),
+        })
+        .unwrap()
+    }
+
     #[test]
     fn additions_and_removals_between_count_and_copy_are_handled() {
-        let mut calls = 0;
-        let list = enumerate(|buffer| {
-            calls += 1;
-            let current = if calls == 1 {
-                vec![US]
-            } else {
-                vec![US, PINYIN, JAPANESE]
-            };
-            if buffer.is_empty() {
-                return current.len() as i32;
-            }
-            let copied = current.len().min(buffer.len());
-            for (slot, item) in buffer.iter_mut().zip(current) {
-                *slot = item.0 as HKL;
-            }
-            copied as i32
+        let mut counts = [1, 3].into_iter();
+        let list = read_layouts(|buffer| match buffer {
+            None => counts.next().unwrap(),
+            Some(out) => copy_layouts(out, &[US, PINYIN, JAPANESE]),
         })
         .unwrap();
-        assert_eq!(list.next(PINYIN), JAPANESE);
-        let shrunk = enumerate(|buffer| {
-            if buffer.is_empty() {
-                return 3;
+        assert_eq!(list, [US, PINYIN, JAPANESE]);
+        let shrunk = read_layouts(|buffer| match buffer {
+            None => 3,
+            Some(out) => {
+                copy_layouts(out, &[PINYIN, US]);
+                1 // Only the first slot belongs to this snapshot.
             }
-            buffer[0] = PINYIN.0 as HKL;
-            1
+        })
+        .unwrap();
+        assert_eq!(shrunk, [PINYIN]);
+        assert_eq!(Layouts::for_cycle(shrunk).unwrap_err(), TOO_FEW);
+    }
+
+    #[test]
+    fn enumerating_filters_invalid_and_duplicate_handles_in_windows_order() {
+        let list = snapshot(&[Layout(0), US, DVORAK, US, Layout(usize::MAX), PINYIN]);
+        assert_eq!(list, [US, DVORAK, PINYIN]);
+        assert_eq!(snapshot(&[PINYIN, PINYIN]), [PINYIN]);
+    }
+
+    #[test]
+    fn invalid_counts_and_failed_copies_never_become_layouts() {
+        for count in [-1, 0, i32::MAX] {
+            assert!(
+                read_layouts(|buffer| {
+                    assert!(buffer.is_none());
+                    count
+                })
+                .is_err()
+            );
+        }
+        for copied in [-1, 0, 3] {
+            assert!(read_layouts(|buffer| if buffer.is_none() { 1 } else { copied }).is_err());
+        }
+    }
+
+    #[test]
+    fn continuously_growing_list_stops_after_three_snapshots() {
+        let mut copies = 0;
+        let result = read_layouts(|buffer| match buffer {
+            None => 1,
+            Some(out) => {
+                copies += 1;
+                copy_layouts(out, &[US, JAPANESE])
+            }
         });
-        assert_eq!(shrunk.unwrap_err(), TOO_FEW);
+        assert!(result.is_err());
+        assert_eq!(copies, 3);
     }
 
     #[test]
@@ -972,7 +1017,7 @@ mod tests {
 
     #[test]
     fn legacy_console_uses_english_submode_only_for_a_chinese_english_pair() {
-        let pair = Switch::Layouts(Layouts::new([US, PINYIN]).unwrap());
+        let pair = Switch::Layouts(Layouts::for_cycle(vec![US, PINYIN]).unwrap());
         let native = Some(status(0x401, true));
         assert_eq!(
             pair.decide(PINYIN, native, true),
@@ -982,7 +1027,7 @@ mod tests {
             pair.decide(PINYIN, Some(status(0, false)), true),
             Ok(Action::Set(Mode::Native(1)))
         );
-        let other = Switch::Layouts(Layouts::new([Layout(0x0407_0407), PINYIN]).unwrap());
+        let other = Switch::Layouts(Layouts::for_cycle(vec![Layout(0x0407_0407), PINYIN]).unwrap());
         assert_eq!(
             other.decide(PINYIN, native, true),
             Ok(Action::Layout(Layout(0x0407_0407)))
@@ -991,11 +1036,9 @@ mod tests {
 
     #[test]
     fn layout_mode_restores_cjk_before_cycling_and_reloads_each_press() {
-        let two = Switch::prepare(Method::KeyboardLayouts, || Layouts::new([US, PINYIN])).unwrap();
-        let three = Switch::prepare(Method::KeyboardLayouts, || {
-            Layouts::new([US, PINYIN, JAPANESE])
-        })
-        .unwrap();
+        let two = Switch::prepare(Method::KeyboardLayouts, || Ok(vec![US, PINYIN])).unwrap();
+        let three =
+            Switch::prepare(Method::KeyboardLayouts, || Ok(vec![US, PINYIN, JAPANESE])).unwrap();
         let native = Some(status(0x401, true));
         assert_eq!(two.decide(PINYIN, native, false), Ok(Action::Layout(US)));
         assert_eq!(
@@ -1021,7 +1064,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            Switch::prepare(Method::KeyboardLayouts, || Layouts::new([PINYIN])),
+            Switch::prepare(Method::KeyboardLayouts, || Ok(vec![PINYIN])),
             Err(TOO_FEW)
         ));
     }
@@ -1087,7 +1130,7 @@ mod tests {
 
     #[test]
     fn unknown_handles_and_language_aliases_do_not_hide_an_unchanged_keyboard() {
-        let list = Layouts::new([US, PINYIN, US, JAPANESE, Layout(0)]).unwrap();
+        let list = Layouts::for_cycle(snapshot(&[US, PINYIN, US, JAPANESE, Layout(0)])).unwrap();
         assert_eq!(list.next(US), PINYIN);
         assert_eq!(list.next(PINYIN), JAPANESE);
         assert_eq!(list.next(JAPANESE), US);
@@ -1096,11 +1139,14 @@ mod tests {
         assert_eq!(list.next(alias), JAPANESE);
         assert!(list.reached(US, PINYIN, alias));
         assert!(!list.reached(alias, PINYIN, alias));
-        let two_us = Layouts::new([US, DVORAK, JAPANESE]).unwrap();
+        let two_us = Layouts::for_cycle(vec![US, DVORAK, JAPANESE]).unwrap();
         assert!(!two_us.reached(JAPANESE, US, DVORAK));
         assert_eq!(two_us.next(DVORAK), JAPANESE);
-        assert_eq!(Layouts::new([PINYIN, PINYIN]).unwrap_err(), TOO_FEW);
-        assert_eq!(Layouts::new([]).unwrap_err(), TOO_FEW);
+        assert_eq!(
+            Layouts::for_cycle(snapshot(&[PINYIN, PINYIN])).unwrap_err(),
+            TOO_FEW
+        );
+        assert_eq!(Layouts::for_cycle(vec![]).unwrap_err(), TOO_FEW);
     }
 
     #[test]
@@ -1112,7 +1158,7 @@ mod tests {
             [US, DVORAK],
         ] {
             let [a, b] = pair;
-            let list = Layouts::new([a, b, a]).unwrap();
+            let list = Layouts::for_cycle(snapshot(&[a, b, a])).unwrap();
             assert_eq!(list.next(a), b);
             assert_eq!(list.next(b), a);
             assert!(!list.reached(a, b, a));

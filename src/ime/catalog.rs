@@ -4,7 +4,6 @@ use super::{
     Layout,
     profile::{self, Provider},
 };
-use std::ptr::null_mut;
 use windows::{
     Win32::{
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
@@ -17,7 +16,7 @@ use windows_sys::Win32::{
     UI::{
         Input::{
             Ime::{ImmGetDescriptionW, ImmIsIME},
-            KeyboardAndMouse::{GetKeyboardLayoutList, HKL},
+            KeyboardAndMouse::HKL,
         },
         WindowsAndMessaging::{SPI_GETTHREADLOCALINPUTSETTINGS, SystemParametersInfoW},
     },
@@ -159,12 +158,12 @@ impl Scope {
     pub(super) fn bridge(
         &self,
         p: &ImeProfile,
-        handles: &[usize],
+        handles: &[Layout],
     ) -> Result<Option<usize>, &'static str> {
         let hkl = match p.kind {
             Kind::Tip(..) => {
-                let mut matches = handles.iter().copied().filter(|&h| h as u16 == p.lang);
-                let first = matches.next();
+                let mut matches = handles.iter().filter(|h| h.lang() == p.lang);
+                let first = matches.next().map(|h| h.0);
                 if matches!(self, Self::PerWindow(_))
                     && (first.is_none() || matches.next().is_some())
                 {
@@ -173,7 +172,7 @@ impl Scope {
                 first
             }
             Kind::Keyboard(h) | Kind::Legacy(h) => {
-                if !handles.contains(&h) {
+                if !handles.contains(&Layout(h)) {
                     return Err(super::MISSING);
                 }
                 Some(h)
@@ -340,16 +339,6 @@ fn add_keyboard(
     }
 }
 
-pub(super) fn loaded_handles() -> Vec<usize> {
-    let count = unsafe { GetKeyboardLayoutList(0, null_mut()) };
-    let mut buf = vec![null_mut(); count.max(0) as usize + 1];
-    let copied = unsafe { GetKeyboardLayoutList(buf.len() as i32, buf.as_mut_ptr()) };
-    buf.into_iter()
-        .take(copied.max(0) as usize)
-        .map(|h| h as usize)
-        .collect()
-}
-
 // Called on the application's COM STA (or a temporary STA during refresh).
 pub fn list_installed_imes() -> windows::core::Result<Vec<ImeProfile>> {
     let manager = manager()?;
@@ -405,8 +394,11 @@ pub fn list_installed_imes() -> windows::core::Result<Vec<ImeProfile>> {
     for key in keys {
         add(key, true);
     }
-    for key in loaded_handles() {
-        add(key, false);
+    // The IMM list supplements TSF. Keep the enabled TSF profiles on query failure.
+    if let Ok(layouts) = super::loaded_layouts() {
+        for layout in layouts {
+            add(layout.0, false);
+        }
     }
     list.sort_by_cached_key(|p| {
         let (n, tag, _) = p.group();
@@ -439,13 +431,20 @@ mod tests {
         assert_eq!(scope.active(&b, Layout(hkl)), Ok(false));
         assert_eq!(scope.active(&a, Layout(us)), Ok(false));
         assert_eq!(scope.active(&keyboard, Layout(us)), Ok(true));
-        assert_eq!(scope.bridge(&a, &[us, hkl]), Ok(Some(hkl)));
-        assert_eq!(scope.bridge(&a, &[us, hkl, 0xe1230804]), Err(AMBIGUOUS));
+        let handles = [Layout(us), Layout(hkl)];
+        assert_eq!(scope.bridge(&a, &handles), Ok(Some(hkl)));
+        assert_eq!(
+            scope.bridge(&a, &[Layout(hkl), Layout(0xe1230804)]),
+            Err(AMBIGUOUS)
+        );
         let mixed = Scope::PerWindow(vec![a.clone(), b.clone(), keyboard.clone()]);
         assert_eq!(mixed.active(&a, Layout(hkl)), Err(AMBIGUOUS));
         assert_eq!(mixed.active(&b, Layout(hkl)), Err(AMBIGUOUS));
-        assert_eq!(mixed.bridge(&b, &[us, hkl]), Err(AMBIGUOUS));
-        assert_eq!(mixed.bridge(&keyboard, &[hkl]), Err(super::super::MISSING));
+        assert_eq!(mixed.bridge(&b, &handles), Err(AMBIGUOUS));
+        assert_eq!(
+            mixed.bridge(&keyboard, &[Layout(hkl)]),
+            Err(super::super::MISSING)
+        );
         assert!(!mixed.request_session_tip(&b));
     }
     #[test]
@@ -481,6 +480,14 @@ mod tests {
         p.guidProfile = GUID::from_u128(1);
         let b = tip(&p, "搜狗拼音".into());
         assert_ne!(a.id, b.id);
+        let shared = [Layout(0x08040804)];
+        for profile in [&a, &b] {
+            assert_eq!(Scope::Session.bridge(profile, &[]), Ok(None));
+            assert_eq!(
+                Scope::Session.bridge(profile, &shared),
+                Ok(Some(shared[0].0))
+            );
+        }
         let mut list = vec![a, b];
         add_keyboard(&mut list, 0x08040804, false, String::new(), true);
         assert_eq!(list.len(), 2);
