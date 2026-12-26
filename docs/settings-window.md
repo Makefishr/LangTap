@@ -45,7 +45,7 @@ let _ = slint::invoke_from_event_loop(|| {
 
 `Settings.selected_ime` 指定当前档案，`ime_profiles` 保存各自的切换方式、B 目标、切换键、组字保护、时长和两项空格键拦截。其余全局选项由所有档案共享。旧配置在首次绑定时迁移。只有一个可用输入法时首次启动直接绑定，多项时等待手动选择。找不到已保存的标识时保留原档案并提示重新选择。
 
-`Editor` 切换前保存当前草稿，分开比较选中项、可见的设置值及其他档案的草稿。保存时一起提交，取消时一起放弃。托盘只在没有未保存草稿时切换档案，不改动 Windows 的输入语言、自启或系统快捷键。当前输入法只用于短按执行前的身份校验和明确指定的 A/B 切换，不触发自动选择。
+`Editor` 切换前保存当前草稿，分开比较选中项、可见的设置值及其他档案的草稿。首次选档前修改的时长和空格键拦截会带入首个档案。只改全局设置时，无需先绑定档案，也不会消耗旧版待迁移的设置。保存时一起提交，取消时一起放弃。托盘和设置窗口对配对目标使用相同的校验。若输入法 B 已不可用，托盘保留原来的选择。当前输入法只用于短按执行前的身份校验和明确指定的 A/B 切换，不触发自动选择。
 
 `ui/ime_dropdown.slint` 是独立的浮动弹层。`src/ime/keys.rs` 只在用户明确指定按键时工作，对于外部输入框，无法确认组字状态时默认跳过。设置页会在测试前提示用户开启该档案的模拟按键权限，或改用推荐方式。切换不同自定义按键时保留同一档案的选择，改回推荐方式时关闭模拟。
 
@@ -53,7 +53,9 @@ A/B 配对和循环切换共用 `Target::restore_native`。在 Windows 的按窗
 
 `src/ime/vendor.rs` 处理搜狗拼音、微信输入法和小狼毫。搜狗优先修改本地输入标志，微信优先请求打开或关闭。小狼毫使用[服务窗口的命令处理接口](https://github.com/rime/weasel/blob/master/WeaselIPCServer/WeaselServerImpl.cpp)和[ASCII 命令编号](https://github.com/rime/weasel/blob/master/include/resource.h)，只联系当前桌面的服务。切换前后会核对输入框、布局和活动服务。读回确认前不会报告成功。
 
-保存沿用 `crate::save_settings(settings, explicit)`。仅在用户实际改变开机启动开关时传入 `explicit = true`。任务管理器禁用自启时，保存其他选项会保持原有登记意图。保存失败保留草稿，成功后更新比较基准并显示两秒反馈。需要提权时先显示确认，再交给原流程。
+设置窗口和命令行写入前共用当前用户的互斥锁。保存时重新读取配置，用户未调整自启开关时沿用最新自启值，检测到其他外部修改时保留草稿并提示重新打开。任务管理器禁用自启时，保存其他选项会保持原有登记意图。
+
+配置落盘后更新比较基准。若系统操作仍有错误，保留再次保存的入口，窗口重开后仍可重试。只有全部生效后才显示两秒成功反馈。明确请求恢复快捷键时必须存在原始备份。正常启动时若未接管快捷键且无备份，程序不改动系统值。
 
 ## 文件与外观
 
@@ -66,7 +68,7 @@ A/B 配对和循环切换共用 `Target::restore_native`。在 Windows 的按窗
 
 ## 验证
 
-在项目根目录用 PowerShell 分别运行以下命令。后两项需要交互式 Windows 桌面，分开调用可使两项测试各自拥有独立的事件循环。
+在项目根目录用 PowerShell 分别运行以下命令。带 `--ignored` 的桌面测试要分开执行，让各自的事件循环独立运行。托盘测试还需要正在运行的资源管理器。
 
 ```powershell
 cargo fmt --all -- --check
@@ -74,6 +76,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked -- --test-threads=1
 cargo test --locked tray_and_hook_lifecycle -- --ignored --test-threads=1
 cargo test --locked settings_interaction -- --ignored --test-threads=1
+cargo test --locked profile_picker_interaction -- --ignored --test-threads=1
+cargo test --locked retry_after_system_warning -- --ignored --test-threads=1
 ```
 
-如需保存渲染图，在运行最后一项前将 `LANGTAP_UI_PREVIEW` 设为已存在的输出目录。测试使用独立草稿和模拟保存回调，预览中的模式、开关及徽章是测试数据。Slint 快照只含窗口客户区，系统绘制的外部阴影、窗口圆角和桌面背景不在图内。
+如需保存渲染图，在运行 `settings_interaction` 或 `profile_picker_interaction` 前将 `LANGTAP_UI_PREVIEW` 设为已存在的输出目录。测试使用独立草稿和模拟保存回调，预览中的模式、开关及徽章是测试数据。Slint 快照只含窗口客户区，系统绘制的外部阴影、窗口圆角和桌面背景不在图内。

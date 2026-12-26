@@ -12,6 +12,7 @@ mod startup;
 mod ui;
 
 use data::{Settings, log};
+use registry::Hotkeys;
 use session::{Instance, admin};
 use startup::{Apartment, Startup};
 use std::{io, process::ExitCode};
@@ -23,7 +24,28 @@ fn wide(s: &str) -> Vec<u16> {
 
 enum ApplyMode {
     Startup,
-    Save { autostart_changed: bool },
+    Save {
+        autostart_changed: bool,
+        restore_hotkeys: bool,
+    },
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Retry {
+    restore_hotkeys: bool,
+    approval_for: Option<bool>,
+}
+impl Retry {
+    fn approval_required(self, autostart: Option<bool>) -> bool {
+        self.approval_for.is_some() && self.approval_for == autostart
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Applied {
+    elevate: bool,
+    warnings: Vec<String>,
+    retry: Retry,
 }
 
 enum Registration {
@@ -37,7 +59,7 @@ trait Runtime {
     fn load(&self) -> io::Result<Settings>;
     fn save(&mut self, settings: &Settings) -> io::Result<()>;
     fn configure_hook(&mut self, settings: &Settings);
-    fn hotkeys(&mut self, disable: bool) -> io::Result<()>;
+    fn hotkeys(&mut self, action: Hotkeys) -> io::Result<()>;
     fn registered(&self) -> io::Result<bool>;
     fn reset_approval(&mut self) -> io::Result<()>;
     fn reconcile(&mut self, enabled: bool, administrator: bool) -> io::Result<Registration>;
@@ -57,8 +79,8 @@ impl Runtime for WindowsRuntime {
     fn configure_hook(&mut self, settings: &Settings) {
         hook::configure(settings)
     }
-    fn hotkeys(&mut self, disable: bool) -> io::Result<()> {
-        registry::apply_hotkeys(disable)
+    fn hotkeys(&mut self, action: Hotkeys) -> io::Result<()> {
+        registry::apply_hotkeys(action)
     }
     fn registered(&self) -> io::Result<bool> {
         Startup::connect()?.registered()
@@ -80,19 +102,16 @@ impl Runtime for WindowsRuntime {
     }
 }
 
-fn apply(
-    runtime: &mut impl Runtime,
-    mut s: Settings,
-    mode: ApplyMode,
-) -> io::Result<(bool, Vec<String>)> {
+fn apply(runtime: &mut impl Runtime, mut s: Settings, mode: ApplyMode) -> io::Result<Applied> {
     let mut warnings = Vec::new();
     let interactive = matches!(mode, ApplyMode::Save { .. });
-    let explicit = matches!(
-        mode,
+    let (explicit, restore_hotkeys) = match mode {
+        ApplyMode::Startup => (false, false),
         ApplyMode::Save {
-            autostart_changed: true
-        }
-    );
+            autostart_changed,
+            restore_hotkeys,
+        } => (autostart_changed, restore_hotkeys),
+    };
     if interactive {
         // A failed save must leave the running hook and Windows settings alone.
         runtime.save(&s)?;
@@ -110,7 +129,16 @@ fn apply(
         }
     }
     runtime.configure_hook(&s);
-    if let Err(e) = runtime.hotkeys(s.disable_system_hotkeys) {
+    let action = if s.disable_system_hotkeys {
+        Hotkeys::Disable
+    } else if restore_hotkeys {
+        Hotkeys::Restore
+    } else {
+        Hotkeys::RestoreIfPresent
+    };
+    let mut retry = Retry::default();
+    if let Err(e) = runtime.hotkeys(action) {
+        retry.restore_hotkeys = action != Hotkeys::Disable;
         warnings.push(format!("系统快捷键未能完整应用：{e}"));
     }
     let mut elevate = interactive && s.run_as_administrator && !runtime.elevated();
@@ -121,18 +149,35 @@ fn apply(
         if enabled && explicit {
             // Consume the explicit re-enable before a possible handoff. The new
             // instance only sees persisted preferences, not the UI baseline.
-            runtime.reset_approval()?;
+            runtime
+                .reset_approval()
+                .inspect_err(|_| retry.approval_for = Some(true))?;
         }
-        match runtime.reconcile(enabled, s.run_as_administrator)? {
+        let registration = runtime
+            .reconcile(enabled, s.run_as_administrator)
+            .inspect_err(|_| {
+                if !enabled && explicit {
+                    retry.approval_for = Some(false);
+                }
+            })?;
+        let cleanup = match registration {
             // The Run value and task may already be gone, leaving only StartupApproved.
-            Registration::Ready if !enabled && explicit => runtime.reset_approval()?,
+            Registration::Ready => !enabled && explicit,
             // Clean up after an explicit uninstall, including deferred elevated repairs.
-            Registration::Removed if !interactive || explicit => runtime.reset_approval()?,
-            Registration::Ready | Registration::Removed => {}
-            Registration::NeedsElevation if interactive => elevate = true,
+            Registration::Removed => !interactive || explicit,
             Registration::NeedsElevation => {
-                warnings.push("更新启动任务需要管理员权限，请在设置中重新保存。".into())
+                if interactive {
+                    elevate = true;
+                } else {
+                    warnings.push("更新启动任务需要管理员权限，请在设置中重新保存。".into())
+                }
+                false
             }
+        };
+        if cleanup {
+            runtime
+                .reset_approval()
+                .inspect_err(|_| retry.approval_for = Some(false))?;
         }
         Ok(())
     })();
@@ -142,14 +187,25 @@ fn apply(
     for msg in &warnings {
         log(msg);
     }
-    Ok((elevate, warnings))
+    Ok(Applied {
+        elevate,
+        warnings,
+        retry,
+    })
 }
 
-fn save_settings(s: Settings, autostart_changed: bool) -> io::Result<(bool, Vec<String>)> {
+fn save_settings(
+    s: Settings,
+    autostart_changed: bool,
+    restore_hotkeys: bool,
+) -> io::Result<Applied> {
     apply(
         &mut WindowsRuntime,
         s,
-        ApplyMode::Save { autostart_changed },
+        ApplyMode::Save {
+            autostart_changed,
+            restore_hotkeys,
+        },
     )
 }
 
@@ -174,9 +230,11 @@ fn manage(enabled: bool, child: bool) -> io::Result<()> {
     if child && !admin() {
         return Err(io::Error::other("缺少管理员权限"));
     }
+    let guard = Instance::settings_write()?;
     let mut s = Settings::read()?;
     let startup = Startup::connect()?;
     if startup.needs_elevation(enabled, s.run_as_administrator)? {
+        drop(guard);
         return session::elevated_cli(enabled);
     }
     startup.apply(enabled, s.run_as_administrator)?;
@@ -192,8 +250,8 @@ fn desktop(login: bool, task: bool, mut ready: Option<&str>) -> io::Result<()> {
         return Err(io::Error::other("无效的管理员重启请求"));
     }
     let mut notices = Vec::new();
-    let mut s = Settings::read()?;
-    if login && !task && s.run_as_administrator && !admin() {
+    let want_admin = Settings::read()?.run_as_administrator;
+    if login && !task && want_admin && !admin() {
         match Startup::connect().and_then(|st| st.start_task()) {
             Ok(()) => return Ok(()),
             Err(e) => notices.push(format!("管理员自启失败，本次以普通模式运行。{e}")),
@@ -202,7 +260,7 @@ fn desktop(login: bool, task: bool, mut ready: Option<&str>) -> io::Result<()> {
     let Some(mut instance) = Instance::acquire(if ready.is_some() { 30000 } else { 0 })? else {
         return Ok(());
     };
-    if !login && !admin() && s.run_as_administrator {
+    if !login && !admin() && want_admin {
         match session::handoff(instance) {
             Ok(()) => return Ok(()),
             Err(e) => notices.push(format!("管理员模式启动失败，本次以普通模式运行。{e}")),
@@ -212,7 +270,15 @@ fn desktop(login: bool, task: bool, mut ready: Option<&str>) -> io::Result<()> {
         };
         instance = retry;
     }
+    let mut handoff_error = None;
     loop {
+        // An install/uninstall may have completed while UAC or the previous
+        // instance was pending. Read again under the same lock used by the CLI.
+        let guard = Instance::settings_write()?;
+        let mut s = match handoff_error.take() {
+            Some(error) => rollback_elevation(&mut WindowsRuntime, error, &mut notices)?,
+            None => Settings::read()?,
+        };
         if s.selected_ime.is_none()
             && s.ime_profiles.is_empty()
             && let Ok(list) = ime::catalog::list_installed_imes()
@@ -231,7 +297,10 @@ fn desktop(login: bool, task: bool, mut ready: Option<&str>) -> io::Result<()> {
             env!("CARGO_PKG_VERSION"),
             admin()
         ));
-        notices.extend(apply(&mut WindowsRuntime, s, ApplyMode::Startup)?.1);
+        let applied = apply(&mut WindowsRuntime, s, ApplyMode::Startup)?;
+        drop(guard);
+        settings_window::remember_result(&applied);
+        notices.extend(applied.warnings);
         if !ui::run(&notices, ready.take())? {
             log("LangTap stopped");
             return Ok(());
@@ -244,7 +313,7 @@ fn desktop(login: bool, task: bool, mut ready: Option<&str>) -> io::Result<()> {
             return Ok(());
         };
         instance = retry;
-        s = rollback_elevation(&mut WindowsRuntime, error, &mut notices)?;
+        handoff_error = Some(error);
     }
 }
 

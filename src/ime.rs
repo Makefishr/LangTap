@@ -131,37 +131,23 @@ impl Ime {
                 self.native_mode(state.mode)
             });
         }
-        // Request exactly 0 or 1. Pinyin normalizes 0x400 back to 0x401.
-        Ok(if state.mode & IME_CMODE_NATIVE != 0 {
-            Mode::English
-        } else {
+        // Closed IMEs may retain the last native bit. Request exactly 0 or 1:
+        // Pinyin normalizes 0x400 back to 0x401.
+        Ok(if state.needs_native() {
             Mode::Native(IME_CMODE_NATIVE)
+        } else {
+            Mode::English
         })
     }
 }
 
 pub const UNSUPPORTED: &str = "当前键盘不支持输入法内部切换，请切换到中文、日语或韩语输入法。";
 pub const NO_IMM: &str = "当前输入框未响应输入法控制，请换一个输入框重试。";
+const NO_FOREGROUND: &str = "没有前台窗口";
 
 pub fn should_notify(message: &str) -> bool {
-    matches!(
-        message,
-        TOO_FEW
-            | UNSUPPORTED
-            | NO_IMM
-            | vendor::WEASEL_UNAVAILABLE
-            | vendor::UNCONFIRMED
-            | WRONG_PROFILE
-            | MISSING
-            | CHOOSE
-            | ACTIVATION_FAILED
-            | RESTORE_FAILED
-            | catalog::AMBIGUOUS
-            | keys::UNKNOWN
-            | keys::HELD
-            | keys::COMPOSING
-            | keys::FAILED
-    )
+    // Only a normal focus transition is silent. The worker rate-limits repeats.
+    !matches!(message, FOCUS_CHANGED | NO_FOREGROUND)
 }
 
 enum Switch {
@@ -395,7 +381,7 @@ impl Request {
         binding.check()?;
         let fg = unsafe { GetForegroundWindow() };
         if fg.is_null() {
-            return Err("没有前台窗口");
+            return Err(NO_FOREGROUND);
         }
         let method = binding.options.switching_method;
         let switch = if method == Method::KeyboardLayouts && binding.secondary.is_some() {
@@ -728,12 +714,12 @@ impl Target {
         to: Layout,
         selected: Option<&ImeProfile>,
     ) -> Result<(), &'static str> {
-        if self.layout() != Some(from) {
+        if !self.focused(from) {
             return Err(FOCUS_CHANGED);
         }
-        if unsafe { PostMessageW(self.hwnd, WM_INPUTLANGCHANGEREQUEST, 0, to.0 as isize) } == 0 {
-            return Err("无法发送键盘布局切换请求，请检查目标窗口权限");
-        }
+        self.scope().request_layout(to, |hkl| unsafe {
+            PostMessageW(self.hwnd, WM_INPUTLANGCHANGEREQUEST, 0, hkl as isize) != 0
+        })?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(500) {
             let actual = self.layout().ok_or(FOCUS_CHANGED)?;
@@ -778,6 +764,24 @@ fn on_arrival(layout: Layout, read: impl FnOnce() -> Option<ImeState>) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unconfirmed_switches_are_reported_but_an_interrupted_switch_is_quiet() {
+        let error = apply_mode(
+            Ime::Chinese,
+            Mode::English,
+            |cmd, _| Some(if cmd == GET_MODE { 0x401 } else { 1 }),
+            || {},
+        )
+        .unwrap_err();
+        assert!(should_notify(error));
+        assert!(should_notify("窗口未接受目标键盘布局或响应超时"));
+        assert!(should_notify(
+            "无法发送键盘布局切换请求，请检查目标窗口权限"
+        ));
+        assert!(!should_notify(FOCUS_CHANGED));
+        assert!(!should_notify(NO_FOREGROUND));
+    }
 
     #[test]
     fn manual_selection_never_follows_a_different_or_missing_profile() {
@@ -1106,6 +1110,38 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn internal_switch_reopens_a_closed_ime_even_with_a_stale_native_bit() {
+        for layout in [PINYIN, Layout(0x0404), Layout(0x0412)] {
+            let state = status(0x401, false);
+            let result = Switch::Internal.decide(layout, Some(state), false);
+            assert_eq!(result, Ok(Action::Set(Mode::Native(1))));
+            let Ok(Action::Set(mode)) = result else {
+                unreachable!()
+            };
+            let mut writes = Vec::new();
+            apply_mode(
+                layout.ime().unwrap(),
+                mode,
+                |cmd, value| {
+                    if matches!(cmd, SET_OPEN | SET_MODE) {
+                        writes.push((cmd, value));
+                    }
+                    Some(1)
+                },
+                || {},
+            )
+            .unwrap();
+            assert_eq!(writes, [(SET_OPEN, 1), (SET_MODE, 1)]);
+            for open in [None, Some(true)] {
+                assert_eq!(
+                    Switch::Internal.decide(layout, Some(ImeState { mode: 0x401, open }), false),
+                    Ok(Action::Set(Mode::English))
+                );
+            }
+        }
     }
 
     #[test]

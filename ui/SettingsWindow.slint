@@ -67,6 +67,7 @@ export component SettingsWindow inherits Window {
     callback test-switch();
     in-out property <string> failure;
     in-out property <bool> saved;
+    in property <bool> retry;
     in-out property <bool> busy;
     private property <Preferences> baseline;
     private property <bool> native-mode;
@@ -82,6 +83,7 @@ export component SettingsWindow inherits Window {
     out property <bool> restart;
     private property <bool> exiting;
     private property <string> hint: root.failure != "" ? root.failure
+        : root.retry ? "部分系统设置尚未生效，处理后可再次保存。"
         : root.profile-missing ? "所选输入法已卸载或停用。请重新选择，原有设置会保留。"
         : root.profile-index < 0 ? "请先选择要配置的输入法。"
         : !root.native-mode && root.secondary != "" && partner.selected < 0 ? "输入法 B 已卸载或停用，请重新选择。"
@@ -124,7 +126,7 @@ export component SettingsWindow inherits Window {
         keep.take-focus();
     }
     public function request-save() {
-        if (root.dirty && !root.busy && !root.confirming) {
+        if ((root.dirty || root.retry) && !root.busy && !root.confirming) {
             if (root.needs-admin) {
                 root.restart = true;
                 root.confirming = true;
@@ -256,7 +258,7 @@ export component SettingsWindow inherits Window {
                     compact: true; menu-width: 230px; height-limit: 320px;
                     choices: root.partners; selected: root.partner-index;
                     missing: root.secondary != "" && self.selected < 0;
-                    enabled: root.partners.length > 1 || self.missing;
+                    enabled: root.profile-index >= 0 && (root.partners.length > 1 || self.missing);
                     placeholder: "循环全部（默认）";
                     choose(id, idx) => {root.secondary=id;root.partner-index=idx;root.failure="";}
                 }
@@ -381,7 +383,7 @@ export component SettingsWindow inherits Window {
             Button { x: 358px; y: parent.height - 53px; label: "取消"; clicked => { root.request-close(false); } }
             Button {
                 x: 452px; y: parent.height - 53px; width: 84px;
-                label: "保存"; primary: true; enabled: root.dirty && !root.busy;
+                label: "保存"; primary: true; enabled: (root.dirty || root.retry) && !root.busy;
                 clicked => { root.request-save(); }
             }
         }

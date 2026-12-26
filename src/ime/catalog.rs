@@ -123,31 +123,49 @@ impl Scope {
         }
     }
 
+    // Resolve the actual HKL independently of the selected profile's language.
+    // A different selected language is not evidence that this HKL is unique.
+    fn window_profile(&self, layout: Layout) -> Result<Option<&ImeProfile>, &'static str> {
+        let Self::PerWindow(list) = self else {
+            return Ok(None);
+        };
+        let mut possible = list.iter().filter(|candidate| {
+            candidate.lang == layout.lang()
+                && match candidate.kind {
+                    Kind::Tip(..) => true,
+                    Kind::Legacy(h) | Kind::Keyboard(h) => h == layout.0,
+                }
+        });
+        let one = possible.next().ok_or(AMBIGUOUS)?;
+        if possible.next().is_some() {
+            return Err(AMBIGUOUS);
+        }
+        Ok(Some(one))
+    }
+
     pub(super) fn active(&self, p: &ImeProfile, layout: Layout) -> Result<bool, &'static str> {
+        if let Some(current) = self.window_profile(layout)? {
+            return Ok(current.lang == p.lang && current.kind == p.kind);
+        }
         if p.lang != layout.lang() {
             return Ok(false);
         }
-        match self {
-            Self::Session => Ok(match p.kind {
-                Kind::Tip(clsid, guid) => active_tip(p.lang) == Some((clsid, guid)),
-                Kind::Legacy(h) => h == layout.0,
-                Kind::Keyboard(h) => h == layout.0 && active_tip(p.lang).is_none(),
-            }),
-            Self::PerWindow(list) => {
-                let mut possible = list.iter().filter(|candidate| {
-                    candidate.lang == layout.lang()
-                        && match candidate.kind {
-                            Kind::Tip(..) => true,
-                            Kind::Legacy(h) | Kind::Keyboard(h) => h == layout.0,
-                        }
-                });
-                let one = possible.next().ok_or(AMBIGUOUS)?;
-                if possible.next().is_some() {
-                    return Err(AMBIGUOUS);
-                }
-                Ok(one.kind == p.kind)
-            }
-        }
+        Ok(match p.kind {
+            Kind::Tip(clsid, guid) => active_tip(p.lang) == Some((clsid, guid)),
+            Kind::Legacy(h) => h == layout.0,
+            Kind::Keyboard(h) => h == layout.0 && active_tip(p.lang).is_none(),
+        })
+    }
+
+    pub(super) fn request_layout(
+        &self,
+        to: Layout,
+        post: impl FnOnce(usize) -> bool,
+    ) -> Result<(), &'static str> {
+        self.window_profile(to)?;
+        post(to.0)
+            .then_some(())
+            .ok_or("无法发送键盘布局切换请求，请检查目标窗口权限")
     }
 
     // Never activate a session-wide profile when Windows isolates application windows.
@@ -438,6 +456,7 @@ mod tests {
             Err(AMBIGUOUS)
         );
         let mixed = Scope::PerWindow(vec![a.clone(), b.clone(), keyboard.clone()]);
+        assert_eq!(mixed.active(&keyboard, Layout(hkl)), Err(AMBIGUOUS));
         assert_eq!(mixed.active(&a, Layout(hkl)), Err(AMBIGUOUS));
         assert_eq!(mixed.active(&b, Layout(hkl)), Err(AMBIGUOUS));
         assert_eq!(mixed.bridge(&b, &handles), Err(AMBIGUOUS));
@@ -446,6 +465,37 @@ mod tests {
             Err(super::super::MISSING)
         );
         assert!(!mixed.request_session_tip(&b));
+    }
+
+    #[test]
+    fn a_cycle_cannot_post_to_a_shared_per_window_layout() {
+        let cn = Layout(0x0804_0804);
+        let us = Layout(0x0409_0409);
+        let mut raw = TF_INPUTPROCESSORPROFILE {
+            langid: cn.lang(),
+            ..Default::default()
+        };
+        let a = tip(&raw, "微软拼音".into());
+        raw.guidProfile = GUID::from_u128(3);
+        let b = tip(&raw, "搜狗拼音".into());
+        let english = ImeProfile {
+            lang: us.lang(),
+            kind: Kind::Keyboard(us.0),
+            ..a.clone()
+        };
+        let shared = Scope::PerWindow(vec![english.clone(), a.clone(), b]);
+        let mut posted = Vec::new();
+        let mut send = |h| {
+            posted.push(h);
+            true
+        };
+        let result = shared.request_layout(cn, &mut send);
+        assert_eq!(result, Err(AMBIGUOUS));
+        let single = Scope::PerWindow(vec![english, a]);
+        single.request_layout(cn, &mut send).unwrap();
+        shared.request_layout(us, &mut send).unwrap();
+        Scope::Session.request_layout(cn, &mut send).unwrap();
+        assert_eq!(posted, [cn.0, us.0, cn.0]);
     }
     #[test]
     fn only_enabled_keyboard_services_are_eligible() {

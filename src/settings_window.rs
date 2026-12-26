@@ -13,7 +13,7 @@ use slint::{
     },
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     io,
     ptr::{null, null_mut},
     time::Duration,
@@ -30,6 +30,13 @@ slint::include_modules!();
 thread_local! {
     // The sole strong reference while open. Event handlers only keep weak references.
     static ACTIVE: RefCell<Option<SettingsWindow>> = const { RefCell::new(None) };
+    // A saved preference can still have a pending Windows operation. Keep it
+    // independent of unsaved edits, including when the window is reopened.
+    static RETRY: Cell<Option<crate::Retry>> = const { Cell::new(None) };
+}
+
+pub fn remember_result(result: &crate::Applied) {
+    RETRY.set((!result.warnings.is_empty()).then_some(result.retry));
 }
 
 #[derive(Clone)]
@@ -93,6 +100,28 @@ use crate::{
 };
 use std::{collections::BTreeMap, rc::Rc};
 
+fn validate_profile(p: &ImeProfile, config: &ImeSettings, list: &[ImeProfile]) -> io::Result<()> {
+    let reason = match config.switching_method {
+        Method::KeyboardLayouts => match &config.secondary {
+            Some(id) if *id == p.id => "请选择不同的输入法 B。",
+            Some(id) if !list.iter().any(|other| other.id == *id) => {
+                "配对的输入法 B 已不可用，请重新选择或改用「循环全部」。"
+            }
+            _ => return Ok(()),
+        },
+        Method::ImeNativeMode if !p.supports_mode() => "此键盘不支持输入模式切换。",
+        Method::ImeNativeMode
+            if p.customizable()
+                && config.toggle_key != ToggleKey::Recommended
+                && !config.allow_unknown_composition =>
+        {
+            "请开启「允许在外部应用模拟按键」，或改用「推荐方式」。"
+        }
+        _ => return Ok(()),
+    };
+    Err(io::Error::other(format!("「{}」{reason}", p.name)))
+}
+
 struct Editor {
     base: Loaded,
     selected: Option<String>,
@@ -103,20 +132,26 @@ struct Editor {
 }
 
 impl Editor {
-    fn new(mut base: Loaded, profiles: Vec<ImeProfile>) -> Self {
-        if base.settings.selected_ime.is_none()
+    fn new(base: Loaded, profiles: Vec<ImeProfile>) -> Self {
+        // A single profile may have appeared since startup. The on-disk baseline
+        // must stay unbound until the selection has been saved and applied.
+        let mut selected = base.settings.selected_ime.clone();
+        let mut first = None;
+        if selected.is_none()
             && base.settings.ime_profiles.is_empty()
             && let [only] = profiles.as_slice()
         {
-            base.settings.select(&only.id, only.supports_mode());
+            selected = Some(only.id.clone());
+            if base.settings.legacy.is_some() {
+                first = selected.clone();
+            }
         }
-        let selected = base.settings.selected_ime.clone();
         Self {
             base,
             profiles,
             selected,
             drafts: BTreeMap::new(),
-            first: None,
+            first,
         }
     }
 
@@ -147,6 +182,10 @@ impl Editor {
         if !self.profiles.iter().any(|p| p.id == id) || self.selected.as_deref() == Some(id) {
             return None;
         }
+        let unbound = self
+            .selected
+            .is_none()
+            .then(|| self.base.view(&self.original()));
         if let Some(old) = self.selected.clone() {
             let change = options(previous);
             if change != self.original() {
@@ -159,44 +198,54 @@ impl Editor {
         self.selected = Some(id.to_owned());
         let item = self.drafts.remove(id).unwrap_or_else(|| self.original());
         let mut next = self.base.view(&item);
+        // Only carry over controls edited before the first choice. In particular
+        // an untouched layout card must not override the default for a CJK IME.
+        if let Some(before) = unbound {
+            if previous.duration != before.duration {
+                next.duration = previous.duration;
+            }
+            if previous.block_space != before.block_space {
+                next.block_space = previous.block_space;
+            }
+            if previous.block_win_space != before.block_win_space {
+                next.block_win_space = previous.block_win_space;
+            }
+            if previous.native_mode != before.native_mode {
+                next.native_mode = previous.native_mode;
+            }
+        }
         next.hotkeys = previous.hotkeys;
         next.admin = previous.admin;
         next.startup = previous.startup;
         Some(next)
     }
     fn edited(&self, draft: &Preferences) -> io::Result<(Settings, bool)> {
+        let mut s = self.base.settings.clone();
+        s.disable_system_hotkeys = draft.hotkeys;
+        s.run_as_administrator = draft.admin;
+        let explicit = draft.startup != (s.autostart == Some(true) && !self.base.blocked);
+        if explicit {
+            s.autostart = Some(draft.startup);
+        }
+        let config = options(draft);
+        // Do not bind a profile or consume legacy preferences for a global-only
+        // change, even if the previous input method is no longer installed.
+        if (explicit || s != self.base.settings)
+            && self.selected == s.selected_ime
+            && self.drafts.is_empty()
+            && config == self.original()
+        {
+            return Ok((s, explicit));
+        }
         let p = self
             .current()
             .ok_or_else(|| io::Error::other("请先选择可用的输入法配置"))?;
-        let config = options(draft);
-        if let Some(item) = self.profiles.iter().find(|item| {
-            let opts = if item.id == p.id {
-                Some(&config)
-            } else {
-                self.drafts.get(&item.id)
-            };
-            item.customizable()
-                && opts.is_some_and(|opts| {
-                    opts.switching_method == Method::ImeNativeMode
-                        && opts.toggle_key != ToggleKey::Recommended
-                        && !opts.allow_unknown_composition
-                })
-        }) {
-            return Err(io::Error::other(format!(
-                "「{}」请开启「允许在外部应用模拟按键」，或改用「推荐方式」。",
-                item.name
-            )));
+        validate_profile(p, &config, &self.profiles)?;
+        for item in &self.profiles {
+            if let Some(opts) = self.drafts.get(&item.id) {
+                validate_profile(item, opts, &self.profiles)?;
+            }
         }
-        if config.switching_method == Method::ImeNativeMode && !p.supports_mode() {
-            return Err(io::Error::other("此键盘不支持输入模式切换"));
-        }
-        if config.switching_method == Method::KeyboardLayouts
-            && let Some(other) = &config.secondary
-            && (other == &p.id || !self.profiles.iter().any(|i| i.id == *other))
-        {
-            return Err(io::Error::other("请选择一个不同且可用的输入法 B"));
-        }
-        let mut s = self.base.settings.clone();
         // Preserve a migrated profile even if the first save is made from another one.
         if let Some(owner) = &self.first {
             let native = self
@@ -210,12 +259,6 @@ impl Editor {
         s.ime_profiles.insert(p.id.clone(), config);
         s.selected_ime = Some(p.id.clone());
         s.legacy = None;
-        s.disable_system_hotkeys = draft.hotkeys;
-        s.run_as_administrator = draft.admin;
-        let explicit = draft.startup != (s.autostart == Some(true) && !self.base.blocked);
-        if explicit {
-            s.autostart = Some(draft.startup);
-        }
         Ok((s, explicit))
     }
     fn display(&self, v: &SettingsWindow, draft: Option<Preferences>) {
@@ -436,19 +479,46 @@ pub fn request_exit() {
     }
 }
 
+fn merge_external_autostart(
+    settings: &mut Settings,
+    base: &Settings,
+    mut latest: Settings,
+    explicit: bool,
+) -> io::Result<()> {
+    // CLI install/uninstall owns only autostart. Other external changes cannot
+    // be merged safely without resolving conflicts between individual drafts.
+    let autostart = latest.autostart;
+    latest.autostart = base.autostart;
+    if latest != *base {
+        return Err(io::Error::other(
+            "配置文件已在其他地方修改。请重新打开设置后再编辑，原文件未被覆盖。",
+        ));
+    }
+    if !explicit {
+        settings.autostart = autostart;
+    }
+    Ok(())
+}
+
 fn save(
     view: &SettingsWindow,
     editor: &RefCell<Editor>,
     timer: &Timer,
-    apply: impl FnOnce(Settings, bool) -> io::Result<(bool, Vec<String>)>,
-) -> io::Result<()> {
+    apply: impl FnOnce(&mut Settings, bool, bool) -> io::Result<crate::Applied>,
+) -> io::Result<crate::Applied> {
     let old = editor.borrow().base.clone();
-    let (settings, explicit) = editor.borrow().edited(&view.get_draft())?;
-    if !explicit && settings == old.settings {
-        return Ok(());
+    let (mut settings, explicit) = if view.get_retry() && !view.get_dirty() {
+        (old.settings.clone(), false)
+    } else {
+        editor.borrow().edited(&view.get_draft())?
+    };
+    if !view.get_retry() && !explicit && settings == old.settings {
+        return Ok(crate::Applied::default());
     }
-    let (restart, warnings) = apply(settings.clone(), explicit)?;
-    let blocked = if explicit {
+    let restore = !settings.disable_system_hotkeys
+        && (old.settings.disable_system_hotkeys || RETRY.get().is_some_and(|r| r.restore_hotkeys));
+    let outcome = apply(&mut settings, explicit, restore)?;
+    let blocked = if explicit || view.get_retry() || settings.autostart != old.settings.autostart {
         settings.autostart == Some(true) && startup::disabled().unwrap_or(old.blocked)
     } else {
         old.blocked
@@ -462,13 +532,11 @@ fn save(
     }
     view.set_blocked(blocked);
     editor.borrow().display(view, None);
-    if !warnings.is_empty() {
-        // Preserve the full list even when an elevation handoff will close this view.
-        ui::warning("已保存，部分设置尚未生效。\n".to_owned() + &warnings.join("\n"));
-    }
-    if restart {
-        ui::quit(true);
-        return Ok(());
+    remember_result(&outcome);
+    view.set_retry(RETRY.get().is_some());
+    if outcome.elevate || view.get_retry() {
+        view.set_saved(false);
+        return Ok(outcome);
     }
     if view.get_elevated() && old.settings.run_as_administrator && !admin {
         ui::notify("下次启动将使用普通模式。");
@@ -480,7 +548,7 @@ fn save(
             view.set_saved(false);
         }
     });
-    Ok(())
+    Ok(outcome)
 }
 
 fn create(
@@ -494,6 +562,7 @@ fn create(
     view.global::<Theme>().set_keyboard(false);
     view.set_version(env!("CARGO_PKG_VERSION").into());
     view.set_elevated(elevated);
+    view.set_retry(RETRY.get().is_some());
     view.set_blocked(loaded.blocked);
     let base = Rc::new(RefCell::new(Editor::new(loaded, profiles)));
     base.borrow().display(&view, None);
@@ -544,20 +613,38 @@ fn create(
         if let Some(v) = weak.upgrade() {
             v.set_busy(true);
             let globals = base.borrow().base.settings.clone();
-            if let Err(e) = save(&v, &base, &feedback, |s, explicit| {
-                if !explicit
+            let result = save(&v, &base, &feedback, |s, explicit, restore| {
+                let _guard = session::Instance::settings_write()?;
+                merge_external_autostart(s, &globals, load()?.settings, explicit)?;
+                if !v.get_retry()
+                    && !explicit
                     && globals.disable_system_hotkeys == s.disable_system_hotkeys
                     && globals.run_as_administrator == s.run_as_administrator
                     && (!s.run_as_administrator || v.get_elevated())
                 {
                     s.save()?;
-                    crate::hook::configure_with(&s, &base.borrow().profiles);
-                    Ok((false, Vec::new()))
+                    crate::hook::configure_with(s, &base.borrow().profiles);
+                    Ok(crate::Applied::default())
                 } else {
-                    crate::save_settings(s, explicit)
+                    let retry_approval = RETRY
+                        .get()
+                        .is_some_and(|r| r.approval_required(s.autostart));
+                    crate::save_settings(s.clone(), explicit || retry_approval, restore)
                 }
-            }) {
-                v.set_failure(format!("保存失败，{e}").into());
+            });
+            match result {
+                Ok(outcome) => {
+                    if !outcome.warnings.is_empty() {
+                        ui::warning(
+                            "已保存，部分设置尚未生效。\n".to_owned()
+                                + &outcome.warnings.join("\n"),
+                        );
+                    }
+                    if outcome.elevate {
+                        ui::quit(true);
+                    }
+                }
+                Err(e) => v.set_failure(format!("保存失败，{e}").into()),
             }
             v.set_busy(false);
         }
@@ -692,6 +779,20 @@ pub fn tray_profiles() -> (Vec<ImeProfile>, Option<String>) {
     (list, selected)
 }
 
+fn tray_selection<'a>(
+    mut s: Settings,
+    id: &str,
+    list: &'a [ImeProfile],
+) -> io::Result<(Settings, &'a str)> {
+    let selected = list
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| io::Error::other("所选输入法已不可用。"))?;
+    s.select(id, selected.supports_mode());
+    validate_profile(selected, &s.active(), list)?;
+    Ok((s, &selected.name))
+}
+
 pub fn select_from_tray(id: &str) -> io::Result<()> {
     let window = current();
     if let Some(v) = &window
@@ -702,20 +803,17 @@ pub fn select_from_tray(id: &str) -> io::Result<()> {
         return Ok(());
     }
     let list = list_installed_imes().map_err(io::Error::other)?;
-    let selected = list
-        .iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| io::Error::other("所选输入法已不可用。"))?;
-    let mut s = Settings::read()?;
-    s.select(id, selected.supports_mode());
+    let guard = session::Instance::settings_write()?;
+    let (s, name) = tray_selection(Settings::read()?, id, &list)?;
     // Selecting an existing profile must not reconcile global hotkeys, UAC or startup.
     s.save()?;
+    drop(guard);
     crate::hook::configure_with(&s, &list);
     if window.is_some() {
         hide();
         open()?;
     }
-    ui::notify(&format!("已选用「{}」的配置", selected.name));
+    ui::notify(&format!("已选用「{name}」的配置"));
     Ok(())
 }
 
@@ -725,8 +823,15 @@ pub fn open() -> io::Result<()> {
         return Ok(());
     }
     let dark = system_dark();
-    let list = list_installed_imes().map_err(io::Error::other)?;
-    let view = create(load()?, list, is_admin(), dark)?;
+    let list = list_installed_imes();
+    let error = list
+        .as_ref()
+        .err()
+        .map(|e| format!("无法读取输入法列表，仍可修改全局设置。{e}"));
+    let view = create(load()?, list.unwrap_or_default(), is_admin(), dark)?;
+    if let Some(error) = error {
+        view.set_failure(error.into());
+    }
     view.show().map_err(|e| io::Error::other(e.to_string()))?;
     activate(&view);
     ACTIVE.set(Some(view));
@@ -759,6 +864,168 @@ mod tests {
     }
     use slint::LogicalPosition;
     use slint::platform::{Key, PointerEventButton, WindowEvent};
+
+    #[test]
+    fn tray_rejects_a_missing_partner_before_a_profile_can_be_committed() {
+        let list = sample();
+        let mut s = Settings::default();
+        s.select("tip:pinyin", false);
+        s.ime_profiles.get_mut("tip:pinyin").unwrap().secondary = Some("tip:sogou".into());
+        s.select("tip:sogou", true);
+        assert!(tray_selection(s.clone(), "tip:pinyin", &list[..1]).is_err());
+        let (valid, _) = tray_selection(s.clone(), "tip:pinyin", &list).unwrap();
+        assert_eq!(valid.selected_ime.as_deref(), Some("tip:pinyin"));
+        s.ime_profiles
+            .get_mut("tip:pinyin")
+            .unwrap()
+            .switching_method = Method::ImeNativeMode;
+        assert!(tray_selection(s, "tip:pinyin", &list[..1]).is_ok());
+    }
+
+    #[test]
+    fn switching_drafts_cannot_bypass_pair_validation() {
+        let mut profiles = sample();
+        let mut other = profiles[0].clone();
+        other.id = "tip:removed".into();
+        profiles.push(other);
+        let mut settings = Settings::default();
+        settings.select("tip:pinyin", false);
+        let mut editor = Editor::new(
+            Loaded {
+                settings,
+                blocked: false,
+            },
+            profiles,
+        );
+        let mut draft = editor.base.view(&editor.original());
+        draft.secondary = "tip:removed".into();
+        let other = editor.switch("tip:sogou", &draft).unwrap();
+        editor.profiles.pop();
+        assert!(
+            editor
+                .edited(&other)
+                .unwrap_err()
+                .to_string()
+                .contains("微软拼音")
+        );
+    }
+
+    #[test]
+    fn first_profile_keeps_unbound_edits_and_its_own_default_mode() {
+        let loaded = Loaded {
+            settings: Settings::default(),
+            blocked: false,
+        };
+        let mut e = Editor::new(loaded, sample());
+        let mut draft = e.base.view(&e.original());
+        draft.duration = 6;
+        draft.block_space = false;
+        draft.block_win_space = false;
+        draft.hotkeys = false;
+        let a = e.switch("tip:pinyin", &draft).unwrap();
+        assert_eq!(a.duration, 6);
+        assert!(a.native_mode && !a.block_space && !a.block_win_space && !a.hotkeys);
+        let b = e.switch("tip:sogou", &a).unwrap();
+        let (saved, _) = e.edited(&b).unwrap();
+        assert_eq!(saved.ime_profiles["tip:pinyin"].long_press_ms, 600);
+        assert_eq!(saved.active().long_press_ms, 1000);
+        assert!(b.block_space && b.block_win_space && !b.hotkeys);
+    }
+
+    #[test]
+    fn single_remaining_profile_is_a_real_change_until_saved() {
+        let settings = Settings {
+            legacy: Some(ImeSettings {
+                long_press_ms: 800,
+                ..Default::default()
+            }),
+            ..Settings::default()
+        };
+        let e = Editor::new(
+            Loaded {
+                settings: settings.clone(),
+                blocked: false,
+            },
+            sample()[..1].to_vec(),
+        );
+        assert_eq!(e.base.settings, settings);
+        assert_eq!(e.selected.as_deref(), Some("tip:pinyin"));
+        let (saved, _) = e.edited(&e.base.view(&e.original())).unwrap();
+        assert_ne!(saved, e.base.settings);
+        assert_eq!(saved.active().long_press_ms, 800);
+        assert_eq!(saved.active().switching_method, Method::KeyboardLayouts);
+    }
+
+    #[test]
+    fn global_changes_work_without_a_usable_profile_but_do_not_discard_local_edits() {
+        let legacy = Settings {
+            legacy: Some(ImeSettings {
+                long_press_ms: 800,
+                ..Default::default()
+            }),
+            autostart: Some(true),
+            ..Default::default()
+        };
+        let mut missing = legacy.clone();
+        missing.select("tip:removed", true);
+        for settings in [legacy.clone(), missing] {
+            for list in [sample(), Vec::new()] {
+                let e = Editor::new(
+                    Loaded {
+                        settings: settings.clone(),
+                        blocked: false,
+                    },
+                    list,
+                );
+                let mut draft = e.base.view(&e.original());
+                draft.hotkeys = false;
+                draft.startup = false;
+                let (saved, explicit) = e.edited(&draft).unwrap();
+                assert!(explicit);
+                assert_eq!(
+                    saved,
+                    Settings {
+                        disable_system_hotkeys: false,
+                        autostart: Some(false),
+                        ..settings.clone()
+                    }
+                );
+                draft.duration = 12;
+                assert!(e.edited(&draft).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn duration_edit_does_not_undo_a_cli_install_or_uninstall() {
+        for enabled in [false, true] {
+            let mut settings = Settings {
+                autostart: Some(enabled),
+                ..Default::default()
+            };
+            settings.select("tip:pinyin", true);
+            let e = Editor::new(
+                Loaded {
+                    settings: settings.clone(),
+                    blocked: false,
+                },
+                sample(),
+            );
+            let mut draft = e.base.view(&e.original());
+            draft.duration = 6;
+            let (mut edited, explicit) = e.edited(&draft).unwrap();
+            let latest = Settings {
+                autostart: Some(!enabled),
+                ..settings.clone()
+            };
+            merge_external_autostart(&mut edited, &settings, latest, explicit).unwrap();
+            assert_eq!(edited.autostart, Some(!enabled));
+            assert_eq!(edited.active().long_press_ms, 600);
+            let mut conflict = settings.clone();
+            conflict.select("tip:sogou", true);
+            assert!(merge_external_autostart(&mut edited, &settings, conflict, explicit).is_err());
+        }
+    }
 
     #[test]
     fn settings_preserve_disabled_startup_and_every_duration() {
@@ -862,6 +1129,68 @@ mod tests {
         e.profiles.push(old);
         assert_eq!(e.current().unwrap().id, "tip:sogou");
         assert_eq!(e.original().long_press_ms, 1600);
+    }
+
+    #[test]
+    #[ignore = "Slint event loop, isolated settings and simulated system results"]
+    fn retry_after_system_warning() {
+        let settings = Settings {
+            autostart: Some(false),
+            ..Default::default()
+        };
+        let editor = Rc::new(RefCell::new(Editor::new(
+            Loaded {
+                settings,
+                blocked: false,
+            },
+            sample(),
+        )));
+        let v = SettingsWindow::new().unwrap();
+        editor.borrow().display(&v, None);
+        let mut draft = v.get_draft();
+        draft.hotkeys = false;
+        v.invoke_edit_values(draft);
+        let attempts = Rc::new(RefCell::new(Vec::new()));
+        let seen = attempts.clone();
+        let timer = Timer::default();
+        let weak = v.as_weak();
+        v.on_commit(move || {
+            let v = weak.upgrade().unwrap();
+            save(&v, &editor, &timer, |s, explicit, restore| {
+                assert!(!explicit && !s.disable_system_hotkeys);
+                let mut seen = seen.borrow_mut();
+                seen.push(restore);
+                Ok(match seen.len() {
+                    1 => crate::Applied {
+                        retry: crate::Retry {
+                            restore_hotkeys: true,
+                            ..Default::default()
+                        },
+                        warnings: vec!["missing backup".into()],
+                        ..Default::default()
+                    },
+                    2 => crate::Applied {
+                        warnings: vec!["scheduler offline".into()],
+                        ..Default::default()
+                    },
+                    _ => crate::Applied::default(),
+                })
+            })
+            .unwrap();
+        });
+        v.show().unwrap();
+        pump();
+        click(&v, 494., 705.);
+        assert!(!v.get_dirty());
+        assert!(!v.get_saved() && v.get_retry());
+        ctrl_s(&v);
+        assert_eq!(*attempts.borrow(), [true, true]);
+        assert!(!v.get_saved());
+        click(&v, 494., 705.);
+        assert!(v.get_saved() && !v.get_retry());
+        ctrl_s(&v);
+        assert_eq!(*attempts.borrow(), [true, true, false]);
+        v.hide().unwrap();
     }
 
     #[test]
@@ -1129,6 +1458,12 @@ mod tests {
         pump();
         snapshot(&v, "admin-confirm");
         assert_eq!(saves.get(), 1);
+        // On an inactive test desktop the event pump can deliver FocusOut.
+        // Model window activation before sending the synthetic Tab/Enter pair.
+        if unsafe { GetForegroundWindow() } != native {
+            v.window()
+                .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        }
         press(&v, Key::Tab);
         press(&v, Key::Return);
         assert_eq!(saves.get(), 2);
@@ -1136,13 +1471,13 @@ mod tests {
         v.set_elevated(true);
         let base = RefCell::new(Editor::new(loaded, sample()));
         let t = Timer::default();
-        assert!(save(&v, &base, &t, |_, _| Err(io::Error::other("disk full"))).is_err());
+        assert!(save(&v, &base, &t, |_, _, _| Err(io::Error::other("disk full"))).is_err());
         assert!(v.get_dirty());
-        save(&v, &base, &t, |s, explicit| {
+        save(&v, &base, &t, |s, explicit, _| {
             assert_eq!(s.active().switching_method, Method::ImeNativeMode);
             assert!(!explicit);
             assert!(!s.active().block_win_space && !s.active().block_ctrl_space);
-            Ok((false, vec![]))
+            Ok(crate::Applied::default())
         })
         .unwrap();
         assert!(v.get_saved() && !v.get_dirty());

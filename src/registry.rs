@@ -135,9 +135,16 @@ fn validate(b: &Backup) -> io::Result<Vec<Option<RegValue<'static>>>> {
         .collect()
 }
 
-pub fn apply_hotkeys(disable: bool) -> io::Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hotkeys {
+    Disable,
+    Restore,
+    RestoreIfPresent,
+}
+
+pub fn apply_hotkeys(action: Hotkeys) -> io::Result<()> {
     update(
-        disable,
+        action,
         &dir().join("language_hotkeys_backup.json"),
         |name| read(KEY, name),
         |name, value| write(KEY, name, value),
@@ -146,21 +153,37 @@ pub fn apply_hotkeys(disable: bool) -> io::Result<()> {
 }
 
 fn update(
-    disable: bool,
+    action: Hotkeys,
     path: &std::path::Path,
     mut get: impl FnMut(&str) -> io::Result<Option<RegValue<'static>>>,
     mut set: impl FnMut(&str, Option<&RegValue>) -> io::Result<()>,
     reload: impl FnOnce() -> bool,
 ) -> io::Result<()> {
+    let disable = action == Hotkeys::Disable;
+    let off = "3".to_reg_value();
     let backup: Backup = match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if !disable {
-                return Ok(());
+            match action {
+                Hotkeys::Restore => {
+                    return Err(io::Error::other(
+                        "找不到原始快捷键备份，未恢复系统快捷键。请放回 language_hotkeys_backup.json 后重试，或在 Windows「高级键盘设置」中手动设置。",
+                    ));
+                }
+                Hotkeys::RestoreIfPresent => return Ok(()),
+                Hotkeys::Disable => {}
             }
             let mut b = Backup::new();
+            let mut already_disabled = true;
             for name in NAMES {
-                b.insert(name.into(), get(name)?.map(Entry::encode).transpose()?);
+                let original = get(name)?;
+                already_disabled &= original.as_ref() == Some(&off);
+                b.insert(name.into(), original.map(Entry::encode).transpose()?);
+            }
+            if already_disabled {
+                // No change is needed. After backup loss these may be our own
+                // writes, so saving them as the user's originals would be false.
+                return Ok(());
             }
             save_json(path, &b)?;
             b
@@ -169,7 +192,6 @@ fn update(
     };
     // Validate every entry before the first registry write. A failed reload keeps the backup.
     let original = validate(&backup)?;
-    let off = "3".to_reg_value();
     for (name, value) in NAMES.into_iter().zip(original) {
         set(name, if disable { Some(&off) } else { value.as_ref() })?;
     }
@@ -187,14 +209,54 @@ fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Hotkeys::*;
+
+    #[test]
+    fn a_requested_restore_must_not_succeed_without_a_backup() {
+        let path =
+            std::env::temp_dir().join(format!("missing-hotkeys-{}.json", std::process::id()));
+        let run = |action| update(action, &path, |_| panic!(), |_, _| panic!(), || panic!());
+        let err = run(Restore).unwrap_err().to_string();
+        assert!(err.contains("备份") && err.contains("高级键盘设置"));
+        run(RestoreIfPresent).unwrap();
+        assert!(!path.exists());
+    }
+    #[test]
+    fn restarting_after_backup_loss_does_not_replace_the_original_with_disabled_values() {
+        let path = std::env::temp_dir().join(format!("lost-hotkeys-{}.json", std::process::id()));
+        let off = |_: &str| Ok(Some("3".to_reg_value()));
+        let mut writes = 0;
+        update(
+            Disable,
+            &path,
+            off,
+            |_, _| {
+                writes += 1;
+                Ok(())
+            },
+            || true,
+        )
+        .unwrap();
+        let replaced = path.exists();
+        if replaced {
+            fs::remove_file(&path).unwrap();
+        }
+        assert!(
+            !replaced,
+            "an already disabled registry cannot reconstruct the missing backup"
+        );
+        assert_eq!(writes, 0);
+        assert!(update(Restore, &path, off, |_, _| panic!(), || panic!()).is_err());
+    }
+
     #[test]
     fn retry_restore_without_touching_hkcu() {
         let path = std::env::temp_dir().join(format!("hotkeys-test-{}.json", std::process::id()));
         let get = |name: &str| Ok((name != "Hotkey").then(|| "2".to_reg_value()));
         let mut writes = 0;
-        update(false, &path, get, |_, _| panic!(), || panic!()).unwrap();
+        update(RestoreIfPresent, &path, get, |_, _| panic!(), || panic!()).unwrap();
         update(
-            true,
+            Disable,
             &path,
             get,
             |_, v| {
@@ -208,11 +270,11 @@ mod tests {
         .unwrap();
         assert_eq!(writes, 3);
         let original = fs::read(&path).unwrap();
-        update(true, &path, |_| panic!(), |_, _| Ok(()), || true).unwrap();
+        update(Disable, &path, |_| panic!(), |_, _| Ok(()), || true).unwrap();
         assert_eq!(original, fs::read(&path).unwrap());
         assert!(
             update(
-                false,
+                Restore,
                 &path,
                 |_| panic!(),
                 |_, _| Err(io::Error::other("denied")),
@@ -220,10 +282,10 @@ mod tests {
             )
             .is_err()
         );
-        assert!(update(false, &path, |_| panic!(), |_, _| Ok(()), || false).is_err());
+        assert!(update(Restore, &path, |_| panic!(), |_, _| Ok(()), || false).is_err());
         assert!(path.exists());
         update(
-            false,
+            Restore,
             &path,
             |_| panic!(),
             |name, v| {
@@ -235,7 +297,7 @@ mod tests {
         .unwrap();
         assert!(!path.exists());
         fs::write(&path, b"{}").unwrap();
-        assert!(update(true, &path, |_| panic!(), |_, _| panic!(), || panic!()).is_err());
+        assert!(update(Disable, &path, |_| panic!(), |_, _| panic!(), || panic!()).is_err());
         fs::remove_file(path).unwrap();
     }
     #[test]

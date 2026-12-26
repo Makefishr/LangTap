@@ -23,6 +23,8 @@ use windows_sys::Win32::{
 };
 
 const REFRESH_MS: u32 = 60_000;
+// Allow a second press immediately after SendInput while the toggle bit catches up.
+const CAPS_FEEDBACK_MS: u32 = 150;
 const SWITCH_IME: u32 = WM_APP + 1;
 const ENABLE_CAPS: u32 = WM_APP + 2;
 static BLOCK_WIN: AtomicBool = AtomicBool::new(true);
@@ -58,8 +60,8 @@ enum Caps {
     Idle,
     Pending(u32), // Deadline fixed by the first physical key-down.
     Fired(u32),   // Latest activity while waiting for the physical release.
-    On,           // Let the next press turn CapsLock off even before LED feedback.
-    Native,       // Pass through this entire press.
+    AwaitingFeedback(u32),
+    Native, // Pass through this entire press.
 }
 
 fn remaining_ms(deadline: u32, now: u32) -> u32 {
@@ -103,9 +105,11 @@ impl Keys {
         None
     }
 
-    fn release_caps(&mut self) {
+    fn release_caps(&mut self, on: bool) {
         self.caps = match self.caps {
-            Caps::Fired(_) | Caps::On => Caps::On,
+            // Once the toggle bit has been observed, a later off state is real
+            // even if another application (rather than a physical key) set it.
+            Caps::Fired(at) | Caps::AwaitingFeedback(at) if !on => Caps::AwaitingFeedback(at),
             _ => Caps::Idle,
         };
     }
@@ -113,6 +117,11 @@ impl Keys {
     fn caps_event(&mut self, down: bool, time: u32, on: bool, threshold_ms: u32) -> KeyResult {
         use KeyResult::*;
         if down {
+            if let Caps::AwaitingFeedback(at) = self.caps
+                && time.wrapping_sub(at) >= CAPS_FEEDBACK_MS
+            {
+                self.caps = Caps::Idle;
+            }
             return match self.caps {
                 Caps::Pending(_) => Block,
                 Caps::Fired(_) => {
@@ -135,7 +144,7 @@ impl Keys {
             Caps::Fired(_) => Block,
             _ => Pass,
         };
-        self.release_caps();
+        self.release_caps(on);
         action
     }
 
@@ -148,7 +157,7 @@ impl Keys {
         }
         // A release can be lost between removing the old hook and installing this one.
         if !down(VK_CAPITAL) {
-            self.release_caps();
+            self.release_caps(false);
         }
     }
 
@@ -693,6 +702,38 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn an_external_caps_off_restores_short_press_after_a_confirmed_hold() {
+        let mut k = Keys::default();
+        assert_eq!(k.caps_event(true, 10, false, 200), Block);
+        assert_eq!(k.timeout(210), Some(Uppercase));
+        assert_eq!(k.caps_event(false, 260, true, 200), Block);
+        // A different program turned Caps Lock off, without a physical press.
+        assert_eq!(k.caps_event(true, 300, false, 200), Block);
+        assert_eq!(k.caps_event(false, 350, false, 200), Switch);
+    }
+
+    #[test]
+    fn a_missing_caps_acknowledgement_cannot_swallow_a_future_tap() {
+        for start in [0u32, u32::MAX - 250] {
+            let mut k = Keys::default();
+            assert_eq!(k.caps_event(true, start, false, 200), Block);
+            assert_eq!(
+                k.caps_event(false, start.wrapping_add(200), false, 200),
+                Uppercase
+            );
+            k.resync(|_| false);
+            assert_eq!(
+                k.caps_event(true, start.wrapping_add(500), false, 200),
+                Block
+            );
+            assert_eq!(
+                k.caps_event(false, start.wrapping_add(570), false, 200),
+                Switch
+            );
+        }
+    }
+
     #[test]
     fn next_press_after_long_passes_even_before_led_feedback() {
         let mut k = Keys::default();

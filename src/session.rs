@@ -99,12 +99,23 @@ pub fn sid() -> io::Result<String> {
 pub struct Instance(Handle);
 impl Instance {
     pub fn acquire(wait: u32) -> io::Result<Option<Self>> {
+        Self::named(r"Global\LangTap_SingleInstance", wait)
+    }
+
+    // The CLI deliberately runs alongside the tray. Serialize their read/modify/
+    // write sections, but never wait for a UAC child while holding this mutex.
+    pub fn settings_write() -> io::Result<Self> {
+        let name = format!(r"Global\LangTap.SettingsWrite.{}", sid()?);
+        Self::named(&name, 5000)?.ok_or_else(|| io::Error::other("其他实例正在更新设置，请重试。"))
+    }
+
+    fn named(name: &str, wait: u32) -> io::Result<Option<Self>> {
         unsafe {
             // CreateMutexW requests full access when the mutex exists. A standard
             // process can still wait for an elevated owner's mutex with these rights.
             let h = Handle::new(CreateMutexExW(
                 null(),
-                w!(r"Global\LangTap_SingleInstance"),
+                wide(name).as_ptr(),
                 0,
                 SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
             ))?;
@@ -221,6 +232,21 @@ pub fn handoff(instance: Instance) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn settings_writers_exclude_each_other_and_release_on_drop() {
+        let name = format!(r"Local\LangTap.TestWrite.{}", std::process::id());
+        let first = Instance::named(&name, 0).unwrap().unwrap();
+        let second = || {
+            std::thread::scope(|s| {
+                s.spawn(|| Instance::named(&name, 0).unwrap().is_some())
+                    .join()
+                    .unwrap()
+            })
+        };
+        assert!(!second());
+        drop(first);
+        assert!(second());
+    }
     #[test]
     fn cancellation_is_localized_without_masking_other_errors() {
         assert_eq!(
